@@ -142,11 +142,13 @@ export function applyOps(template, ops) {
  * file is written: the path must stay inside rootDir, the text at the offsets must still be oldText, and edits must
  * not overlap. Returns a Map of file path -> original text, so the caller can put the files back.
  */
-export function applyEdits(rootDir, edits) {
+export function applyEdits(rootDir, edits, ext = "ts") {
+  if (!["ts", "tf"].includes(ext)) throw new Error("the fix names a file type that is not allowed");
+  const allowed = new RegExp(`^[\\w./-]+\\.${ext}$`);
   const root = fs.realpathSync(rootDir);
   const byFile = new Map();
   for (const e of edits) {
-    if (!isObj(e) || typeof e.file !== "string" || path.isAbsolute(e.file) || e.file.split(/[\\/]/).includes("..") || !/^[\w./-]+\.ts$/.test(e.file)) throw new Error("the fix names a file that is not allowed");
+    if (!isObj(e) || typeof e.file !== "string" || path.isAbsolute(e.file) || e.file.split(/[\\/]/).includes("..") || !allowed.test(e.file)) throw new Error("the fix names a file that is not allowed");
     if (!Number.isInteger(e.start) || !Number.isInteger(e.end) || e.start < 0 || e.end < e.start || typeof e.oldText !== "string" || typeof e.newText !== "string") throw new Error("the fix has a malformed edit");
     const real = fs.realpathSync(path.join(root, e.file));
     if (!real.startsWith(root + path.sep)) throw new Error("the fix names a file that is not allowed");
