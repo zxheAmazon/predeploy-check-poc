@@ -1,4 +1,4 @@
-// Shared code for the pre-deployment check client: the signed API call, the result summary, and the fix-plan applier.
+// Shared code for the pre-deployment check client: the signed API call, the result summary, and the fix appliers.
 // Node 20, no dependencies. Requests are signed with SigV4 by curl, using the short-lived credentials the workflow gets
 // through GitHub OIDC. No long-lived key is stored anywhere.
 import fs from "node:fs";
@@ -10,7 +10,7 @@ const FORBIDDEN_KEYS = new Set(["__proto__", "prototype", "constructor"]);
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 
 /** One signed call to the check API. Returns { status, body } with body parsed as JSON when possible. */
-export function api(method, route, body) {
+export function signedCall(method, route, body) {
   const base = process.env.CHECK_API_URL;
   const id = process.env.AWS_ACCESS_KEY_ID;
   const secret = process.env.AWS_SECRET_ACCESS_KEY;
@@ -41,9 +41,13 @@ export function api(method, route, body) {
   }
 }
 
-/** Check one template. Throws when the service gives no usable decision (the caller fails closed). */
-export function checkTemplate(templateText) {
-  const r = api("POST", "/v1/checks", { template: templateText });
+/**
+ * Check one change. The body is { template } (CloudFormation or a CDK synth, with optional { source } for fix
+ * suggestions) or { plan } (terraform show -json). Throws when the service gives no usable decision, so the caller
+ * fails closed.
+ */
+export function check(body, call = signedCall) {
+  const r = call("POST", "/v1/checks", body);
   const d = r.body;
   if (r.status !== 200 || !d || !["ALLOW", "DENY"].includes(d.evaluatedAction) || !Array.isArray(d.reasons)) {
     throw new Error(`the check service returned no decision (HTTP ${r.status})`);
@@ -51,27 +55,37 @@ export function checkTemplate(templateText) {
   return d;
 }
 
+// Only a link to the public AWS documentation is shown on a pull request.
+const safeUrl = (u) => (typeof u === "string" && /^https:\/\/docs\.aws\.amazon\.com\/[\w\-./#?=&%]*$/.test(u) ? u : null);
+
 /** What a reader of the pull request needs from a decision: the verdict and one row per problem. */
 export function summarize(decision) {
+  const help = new Map((decision.controls?.results ?? []).map((r) => [`${r.controlId}|${r.resource}`, safeUrl(r.remediationUrl)]));
   const problems = decision.reasons.map((r) => ({
     kind: r.kind,
     control: r.controlId ?? null,
     severity: r.severity ?? r.severityAfter ?? "-",
     resource: r.resource ?? "-",
     detail: r.kind === "CONTROL_FAILED" ? String(r.detail ?? "") : "This change creates or raises an exposure on this resource.",
+    help: help.get(`${r.controlId}|${r.resource}`) ?? null,
   }));
   return { blocked: decision.evaluatedAction === "DENY", checkId: String(decision.decisionId ?? "").slice(0, 12), problems };
 }
 
 const cell = (s) => String(s).replace(/\|/g, "\\|").replace(/\s+/g, " ").trim();
 
-export function resultMarkdown(file, s) {
-  const lines = [`### Pre-deployment security check — ${s.blocked ? "❌ BLOCKED" : "✅ PASSED"}`, "",
-    `\`${file}\` was checked before deploy against the security controls enabled for the target account.`, ""];
+/** The hidden first line that identifies this flavor's comment, so a later run updates it in place. */
+export const marker = (flavor) => `<!-- predeploy-check:${flavor} -->`;
+
+/** The pull request comment for one flavor. `F` is the flavor entry: { key, name, dir, autoFix }. */
+export function resultMarkdown(F, s) {
+  const lines = [marker(F.key), `### Pre-deployment security check (${F.name}) — ${s.blocked ? "❌ BLOCKED" : "✅ PASSED"}`, "",
+    `\`${F.dir}\` was checked before deploy against the security controls enabled for the target account.`, ""];
   if (s.blocked) {
-    lines.push("| Control | Severity | Resource | Why it failed |", "|---|---|---|---|");
-    for (const p of s.problems) lines.push(`| ${cell(p.control ?? p.kind)} | ${cell(p.severity)} | \`${cell(p.resource)}\` | ${cell(p.detail)} |`);
+    lines.push("| Control | Severity | Resource | Why it failed | How to fix |", "|---|---|---|---|---|");
+    for (const p of s.problems) lines.push(`| ${cell(p.control ?? p.kind)} | ${cell(p.severity)} | \`${cell(p.resource)}\` | ${cell(p.detail)} | ${p.help ? `[Guidance](${p.help})` : "-"} |`);
     lines.push("", "Nothing was deployed. This pull request cannot merge until the check passes.");
+    if (!F.autoFix) lines.push("", `An automatic fix is not available for ${F.name} yet. Change the code as the guidance says and push; the check runs again.`);
   } else {
     lines.push("No enabled control is violated by this change.");
   }
@@ -89,7 +103,7 @@ function mergeOrdered(before, after) {
 }
 
 /**
- * Apply the plan's operations to a template object. An operation is { op: "set" | "delete", resource, path, value? }
+ * Apply a fix plan's operations to a template object. An operation is { op: "set" | "delete", resource, path, value? }
  * with the path under the resource's Properties, or { op: "removeResource", resource }. Anything else is refused.
  */
 export function applyOps(template, ops) {
@@ -122,14 +136,50 @@ export function applyOps(template, ops) {
   return T;
 }
 
-/** Ask the service for a fix plan and wait for it. Returns the plan result, or throws. */
-export async function fixPlan(templateText, { waitMs = 150000 } = {}) {
-  const sub = api("POST", "/v1/fix-plans", { template: templateText, newStack: true });
+/**
+ * Apply source edits from the check service to TypeScript files under rootDir. An edit is
+ * { file, start, end, oldText, newText } with offsets into the file as it was sent. Every edit is validated before any
+ * file is written: the path must stay inside rootDir, the text at the offsets must still be oldText, and edits must
+ * not overlap. Returns a Map of file path -> original text, so the caller can put the files back.
+ */
+export function applyEdits(rootDir, edits) {
+  const root = fs.realpathSync(rootDir);
+  const byFile = new Map();
+  for (const e of edits) {
+    if (!isObj(e) || typeof e.file !== "string" || path.isAbsolute(e.file) || e.file.split(/[\\/]/).includes("..") || !/^[\w./-]+\.ts$/.test(e.file)) throw new Error("the fix names a file that is not allowed");
+    if (!Number.isInteger(e.start) || !Number.isInteger(e.end) || e.start < 0 || e.end < e.start || typeof e.oldText !== "string" || typeof e.newText !== "string") throw new Error("the fix has a malformed edit");
+    const real = fs.realpathSync(path.join(root, e.file));
+    if (!real.startsWith(root + path.sep)) throw new Error("the fix names a file that is not allowed");
+    byFile.set(real, [...(byFile.get(real) ?? []), e]);
+  }
+  const originals = new Map();
+  const patched = new Map();
+  for (const [file, list] of byFile) {
+    const original = fs.readFileSync(file, "utf8");
+    let src = original;
+    let next = Infinity;
+    // last edit first, so earlier offsets stay right
+    for (const e of list.slice().sort((a, b) => b.start - a.start)) {
+      if (e.end > next) throw new Error("the fix has overlapping edits");
+      if (src.slice(e.start, e.end) !== e.oldText) throw new Error(`the source changed since the fix was made (${path.basename(file)})`);
+      src = src.slice(0, e.start) + e.newText + src.slice(e.end);
+      next = e.start;
+    }
+    originals.set(file, original);
+    patched.set(file, src);
+  }
+  for (const [file, src] of patched) fs.writeFileSync(file, src);
+  return originals;
+}
+
+/** Ask the service for a fix plan for a template and wait for it. Returns the plan result, or throws. */
+export async function fixPlan(templateText, { call = signedCall, waitMs = 150000, pollMs = 4000 } = {}) {
+  const sub = call("POST", "/v1/fix-plans", { template: templateText, newStack: true });
   if (sub.status !== 202 || !sub.body?.jobId || !/^[A-Za-z0-9-]{8,64}$/.test(sub.body.jobId)) throw new Error(`the fix plan was not accepted (HTTP ${sub.status})`);
   const end = Date.now() + waitMs;
   while (Date.now() < end) {
-    await new Promise((r) => setTimeout(r, 4000));
-    const p = api("GET", `/v1/fix-plans/${sub.body.jobId}`);
+    await new Promise((r) => setTimeout(r, pollMs));
+    const p = call("GET", `/v1/fix-plans/${sub.body.jobId}`);
     if (p.status === 202) continue;
     if (p.status === 200 && p.body?.status === "DONE" && p.body.result) return p.body.result;
     throw new Error(`the fix plan ended without a result (HTTP ${p.status}, ${p.body?.status ?? "no status"})`);

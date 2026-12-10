@@ -1,4 +1,11 @@
 check-result.md
+decision.json
 fix-summary.md
 fix-title.txt
 node_modules/
+cdk.out/
+*.tfstate
+*.tfstate.*
+.terraform/
+tfplan
+plan.json

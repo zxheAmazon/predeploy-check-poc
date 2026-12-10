@@ -1,49 +1,88 @@
 #!/usr/bin/env node
-// Propose a fix for a template the pre-deployment check blocked.
-// 1. Ask the check service for a fix plan (the smallest change that clears the failed controls).
-// 2. Apply the plan to the template file.
-// 3. Check the patched template again. Only a patched template that PASSES is kept.
-// Writes the patched file in place and fix-summary.md (the pull request body). Sets the step output `changed=true`.
-// On any doubt it changes nothing and exits non-zero: no pull request is better than a wrong one.
+// Propose a verified fix for a change the pre-deployment check blocked.
+//   cloudformation  ask the service for a fix plan, apply it to the template file.
+//   cdk             apply the service's source edits to the TypeScript, synthesize again.
+//   terraform       not supported by the service yet: the check blocks with guidance and no fix is proposed.
+// In every flavor the patched change is checked again, and only a patched change that PASSES is kept.
+// Writes the changed files in place, fix-summary.md (the pull request body) and fix-title.txt, and sets the step output
+// `changed=true`. On any doubt it puts everything back, changes nothing, and exits non-zero: no pull request is better
+// than a wrong one.
 import fs from "node:fs";
-import { fixPlan, applyOps, checkTemplate, summarize, setOutput } from "./lib.mjs";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { fixPlan, applyOps, applyEdits, check, summarize, setOutput } from "./lib.mjs";
+import { FLAVORS, CFN_TEMPLATE, buildRequest } from "./flavors.mjs";
 
-const file = process.argv[2];
-if (!file) { console.error("usage: node ci/propose-fix.mjs <template.json>"); process.exit(2); }
-const original = fs.readFileSync(file, "utf8");
-const template = JSON.parse(original);
+const key = process.argv[2];
+const F = FLAVORS[key];
+if (!F) { console.error("usage: node ci/propose-fix.mjs <cloudformation|cdk>"); process.exit(2); }
+if (!F.autoFix) { console.log(`No automatic fix is available for ${F.name} yet.`); process.exit(3); }
 
-const plan = await fixPlan(original);
-const steps = Array.isArray(plan.steps) ? plan.steps : [];
-if (!steps.length || plan.after?.action !== "ALLOW" || (plan.residual ?? []).length) {
-  console.log("The service has no complete fix for this change. No pull request is opened.");
-  process.exit(3);
-}
-
-const patched = applyOps(template, steps.flatMap((s) => s.ops ?? []));
-const patchedText = JSON.stringify(patched, null, 2) + "\n";
-if (patchedText === original) { console.log("The plan changes nothing in this file."); process.exit(3); }
-
-// The fix must pass the same check that blocked the change.
-const recheck = summarize(checkTemplate(patchedText));
-if (recheck.blocked) {
-  console.log("The patched template still fails the check. No pull request is opened.");
-  process.exit(3);
-}
-
-fs.writeFileSync(file, patchedText);
+const give = (msg) => { console.log(msg); process.exit(3); };
+const oneLine = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
 const pr = process.env.PR_NUMBER ? `#${process.env.PR_NUMBER}` : "the pull request";
-const cleared = [...new Set(steps.flatMap((s) => s.controlsCleared ?? []).map((k) => String(k).split("|")[0]))];
+
+let changedFiles = [];
+let what = [];
+let risks = [];
+let cleared = [];
+let recheckId = "";
+
+if (key === "cloudformation") {
+  const original = fs.readFileSync(CFN_TEMPLATE, "utf8");
+  const plan = await fixPlan(original);
+  const steps = Array.isArray(plan.steps) ? plan.steps : [];
+  if (!steps.length || plan.after?.action !== "ALLOW" || (plan.residual ?? []).length) give("The service has no complete fix for this change. No pull request is opened.");
+  const patchedText = JSON.stringify(applyOps(JSON.parse(original), steps.flatMap((s) => s.ops ?? [])), null, 2) + "\n";
+  if (patchedText === original) give("The plan changes nothing in this file.");
+  const recheck = summarize(check({ template: patchedText }));
+  if (recheck.blocked) give("The patched template still fails the check. No pull request is opened.");
+  fs.writeFileSync(CFN_TEMPLATE, patchedText);
+  changedFiles = [CFN_TEMPLATE];
+  what = steps.map((s) => oneLine(s.summary || "A property change"));
+  risks = steps.map((s) => oneLine(s.riskNote)).filter(Boolean);
+  cleared = steps.flatMap((s) => s.controlsCleared ?? []).map((k) => String(k).split("|")[0]);
+  recheckId = recheck.checkId;
+}
+
+if (key === "cdk") {
+  const root = F.dir;
+  const decision = JSON.parse(fs.readFileSync("decision.json", "utf8"));
+  const failed = decision.reasons.filter((r) => r.kind === "CONTROL_FAILED");
+  const recs = (decision.recommendations ?? []).filter((r) => r.kind === "edit" && Array.isArray(r.edits) && r.edits.length);
+  const covered = new Set(recs.map((r) => `${r.controlId}|${r.resource}`));
+  if (!failed.length || failed.some((r) => !covered.has(`${r.controlId}|${r.resource}`))) give("The service has no source edit for every failed control. No pull request is opened.");
+
+  // Apply the edits to the source, synthesize, check again. Put the source back unless the result passes.
+  const originals = applyEdits(root, recs.flatMap((r) => r.edits));
+  const restore = () => { for (const [file, text] of originals) fs.writeFileSync(file, text); };
+  try {
+    execFileSync("npx", ["cdk", "synth", "--quiet"], { cwd: root, stdio: "pipe", timeout: 180000 });
+    const recheck = summarize(check(buildRequest("cdk").body));
+    if (recheck.blocked) { restore(); give("The patched source still fails the check. No pull request is opened."); }
+    recheckId = recheck.checkId;
+  } catch (e) {
+    restore();
+    give(`The patched source could not be checked (${oneLine(e.message).slice(0, 160)}). No pull request is opened.`);
+  }
+  changedFiles = [...originals.keys()].map((f) => path.relative(process.cwd(), f));
+  what = recs.map((r) => oneLine(r.summary || "A source change"));
+  risks = recs.flatMap((r) => r.risk?.notes ?? []).map(oneLine).filter(Boolean);
+  cleared = recs.map((r) => r.controlId);
+}
+
+cleared = [...new Set(cleared)];
 const lines = [
-  `### Fix for the blocked pre-deployment check on ${pr}`, "",
+  `### Fix for the blocked pre-deployment check (${F.name}) on ${pr}`, "",
   "**What changes**", "",
-  ...steps.map((s) => `- ${String(s.summary ?? "A property change").replace(/\s+/g, " ")}`), "",
+  ...what.map((w) => `- ${w}`), "",
+  `**Files:** ${changedFiles.map((f) => `\`${f}\``).join(", ")}`, "",
   cleared.length ? `**Controls cleared:** ${cleared.join(", ")}` : "", "",
-  `**Verified before this pull request was opened:** the patched \`${file}\` was checked again and PASSED (check ID ${recheck.checkId}).`, "",
-  ...steps.filter((s) => s.riskNote).map((s) => `**Risk:** ${String(s.riskNote).replace(/\s+/g, " ")}`), "",
+  `**Verified before this pull request was opened:** the patched change was checked again and PASSED (check ID ${recheckId}).`, "",
+  ...risks.slice(0, 3).map((r) => `**Risk:** ${r}`), "",
   `Merge this pull request into the branch of ${pr}. The check on ${pr} then runs again.`,
 ].filter((l, i, a) => !(l === "" && a[i - 1] === ""));
 fs.writeFileSync("fix-summary.md", lines.join("\n") + "\n");
-fs.writeFileSync("fix-title.txt", `Fix ${cleared.join(", ") || "the blocked check"}: ${String(steps[0].summary ?? "apply the suggested change").replace(/\s+/g, " ").slice(0, 120)}\n`);
+fs.writeFileSync("fix-title.txt", `Fix ${cleared.join(", ") || "the blocked check"} (${F.name}): ${what[0] ?? "apply the suggested change"}`.slice(0, 160) + "\n");
 console.log(lines.join("\n"));
 setOutput("changed", "true");
