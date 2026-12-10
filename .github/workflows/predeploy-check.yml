@@ -1,9 +1,10 @@
 name: predeploy-check
 
-# On every pull request: check the infrastructure change before it can deploy.
-#   PASSED  -> the pull request can merge.
-#   BLOCKED -> the required check fails, the reason is posted on the pull request, and the fix bot opens a pull
-#              request with a verified fix into the same branch.
+# On every pull request: check the infrastructure change before it can deploy, once per infrastructure flavor.
+#   PASSED  -> the check is green for that flavor.
+#   BLOCKED -> the check fails, the reason is posted on the pull request, and (CloudFormation and CDK) the fix bot opens
+#              a pull request with a verified fix into the same branch. Terraform is blocked with guidance only.
+# All three flavors always run, so a pull request that touches only one still reports every required check.
 on:
   pull_request:
 
@@ -12,17 +13,18 @@ permissions:
   contents: read
   pull-requests: write   # post the result on the pull request
 
-concurrency:
-  group: predeploy-check-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
-
 jobs:
   predeploy-check:
-    name: predeploy-check
+    name: predeploy-check (${{ matrix.flavor }})
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    env:
-      TEMPLATE: infra/bucket.json
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        flavor: [cloudformation, terraform, cdk]
+    concurrency:
+      group: predeploy-check-${{ github.event.pull_request.number }}-${{ matrix.flavor }}
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,6 +34,41 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
+
+      # CDK: synthesize the template the check evaluates. No cloud credentials are needed or present at this point.
+      - name: Synthesize the CDK app
+        if: matrix.flavor == 'cdk'
+        working-directory: infra/cdk
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx cdk synth --quiet
+
+      # Terraform: plan locally with placeholder credentials and no provider API calls, then export the plan as JSON.
+      # The plan is what the check evaluates. No real credential is present at this point.
+      - name: Set up Terraform
+        if: matrix.flavor == 'terraform'
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+      # The file name must end in _override.tf: Terraform merges such a file over main.tf. Any other name is a duplicate provider.
+      - name: Plan the Terraform change
+        if: matrix.flavor == 'terraform'
+        working-directory: infra/terraform
+        run: |
+          cat > ci_local_override.tf <<'EOF'
+          provider "aws" {
+            region                      = "us-east-1"
+            access_key                  = "placeholder"
+            secret_key                  = "placeholder"
+            skip_credentials_validation = true
+            skip_requesting_account_id  = true
+            skip_metadata_api_check     = true
+          }
+          EOF
+          terraform init -input=false -no-color
+          terraform plan -input=false -no-color -out=tfplan
+          terraform show -json tfplan > plan.json
+          rm -f ci_local_override.tf tfplan
 
       - name: Get short-lived credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v4
@@ -44,7 +81,7 @@ jobs:
         id: check
         env:
           CHECK_API_URL: ${{ secrets.CHECK_API_URL }}
-        run: node ci/predeploy-check.mjs "$TEMPLATE"
+        run: node ci/predeploy-check.mjs "${{ matrix.flavor }}"
 
       - name: Post the result on the pull request
         if: always() && hashFiles('check-result.md') != ''
@@ -52,16 +89,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
-        run: gh pr comment "$PR_NUMBER" --repo "$REPO" --body-file check-result.md
+          FLAVOR: ${{ matrix.flavor }}
+        run: bash ci/post-comment.sh
 
       # A blocked change from this repository (not a fork, and not a fix branch itself) gets a proposed fix.
       - name: Propose a fix
         id: fix
-        if: failure() && steps.check.outputs.verdict == 'BLOCKED' && github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.head_ref, 'predeploy-fix/')
+        if: failure() && steps.check.outputs.verdict == 'BLOCKED' && matrix.flavor != 'terraform' && github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.head_ref, 'predeploy-fix/')
         env:
           CHECK_API_URL: ${{ secrets.CHECK_API_URL }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: node ci/propose-fix.mjs "$TEMPLATE"
+        run: node ci/propose-fix.mjs "${{ matrix.flavor }}"
 
       - name: Get a token for the fix bot
         id: app
@@ -79,4 +117,5 @@ jobs:
           REPO: ${{ github.repository }}
           HEAD_REF: ${{ github.head_ref }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          FLAVOR: ${{ matrix.flavor }}
         run: bash ci/open-fix-pr.sh
