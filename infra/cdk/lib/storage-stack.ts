@@ -8,7 +8,7 @@ export class StorageStack extends Stack {
 
     // Shared bucket for build artifacts.
     new s3.Bucket(this, 'SharedArtifacts', {
-      blockPublicAccess: new s3.BlockPublicAccess({ blockPublicAcls: false, blockPublicPolicy: false, ignorePublicAcls: false, restrictPublicBuckets: false }),
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
     });
   }
 }
