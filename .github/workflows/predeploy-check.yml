@@ -1,0 +1,82 @@
+name: predeploy-check
+
+# On every pull request: check the infrastructure change before it can deploy.
+#   PASSED  -> the pull request can merge.
+#   BLOCKED -> the required check fails, the reason is posted on the pull request, and the fix bot opens a pull
+#              request with a verified fix into the same branch.
+on:
+  pull_request:
+
+permissions:
+  id-token: write        # short-lived cloud credentials through OIDC; no stored key
+  contents: read
+  pull-requests: write   # post the result on the pull request
+
+concurrency:
+  group: predeploy-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  predeploy-check:
+    name: predeploy-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TEMPLATE: infra/bucket.json
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Get short-lived credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+          mask-aws-account-id: true
+
+      - name: Pre-deployment security check
+        id: check
+        env:
+          CHECK_API_URL: ${{ secrets.CHECK_API_URL }}
+        run: node ci/predeploy-check.mjs "$TEMPLATE"
+
+      - name: Post the result on the pull request
+        if: always() && hashFiles('check-result.md') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: gh pr comment "$PR_NUMBER" --repo "$REPO" --body-file check-result.md
+
+      # A blocked change from this repository (not a fork, and not a fix branch itself) gets a proposed fix.
+      - name: Propose a fix
+        id: fix
+        if: failure() && steps.check.outputs.verdict == 'BLOCKED' && github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.head_ref, 'predeploy-fix/')
+        env:
+          CHECK_API_URL: ${{ secrets.CHECK_API_URL }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: node ci/propose-fix.mjs "$TEMPLATE"
+
+      - name: Get a token for the fix bot
+        id: app
+        if: failure() && steps.fix.outputs.changed == 'true'
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.FIX_APP_ID }}
+          private-key: ${{ secrets.FIX_APP_PRIVATE_KEY }}
+
+      - name: Open the fix pull request
+        if: failure() && steps.fix.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          REPO: ${{ github.repository }}
+          HEAD_REF: ${{ github.head_ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: bash ci/open-fix-pr.sh
