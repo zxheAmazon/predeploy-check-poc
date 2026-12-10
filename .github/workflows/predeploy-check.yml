@@ -50,11 +50,12 @@ jobs:
         uses: hashicorp/setup-terraform@v3
         with:
           terraform_wrapper: false
+      # The file name must end in _override.tf: Terraform merges such a file over main.tf. Any other name is a duplicate provider.
       - name: Plan the Terraform change
         if: matrix.flavor == 'terraform'
         working-directory: infra/terraform
         run: |
-          cat > ci_local_plan_only.tf <<'EOF'
+          cat > ci_local_override.tf <<'EOF'
           provider "aws" {
             region                      = "us-east-1"
             access_key                  = "placeholder"
@@ -67,7 +68,7 @@ jobs:
           terraform init -input=false -no-color
           terraform plan -input=false -no-color -out=tfplan
           terraform show -json tfplan > plan.json
-          rm -f ci_local_plan_only.tf tfplan
+          rm -f ci_local_override.tf tfplan
 
       - name: Get short-lived credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v4
