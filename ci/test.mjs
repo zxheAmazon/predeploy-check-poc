@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { summarize, resultMarkdown, applyOps, applyEdits, check, marker, fixPlan } from "./lib.mjs";
-import { FLAVORS, buildRequest } from "./flavors.mjs";
+import { FLAVORS, buildRequest, githubContext, readTfSource } from "./flavors.mjs";
 
 const TEMPLATE = { Resources: { Bucket: { Type: "AWS::S3::Bucket", Properties: {
   PublicAccessBlockConfiguration: { BlockPublicAcls: false, BlockPublicPolicy: false, IgnorePublicAcls: false, RestrictPublicBuckets: false } } } } };
@@ -45,8 +45,9 @@ test("resultMarkdown: names the control, the flavor and the marker; says the PR 
   assert.match(resultMarkdown(F, { blocked: false, checkId: "abc", problems: [] }), /PASSED/);
 });
 
-test("resultMarkdown: a flavor without an automatic fix says so", () => {
-  const md = resultMarkdown(FLAVORS.terraform, { blocked: true, checkId: "abc", problems: [{ kind: "CONTROL_FAILED", control: "S3.8", severity: "HIGH", resource: "r", detail: "d", help: null }] });
+test("resultMarkdown: a flavor without an automatic fix says so; every flavor here has one", () => {
+  assert.deepEqual(Object.values(FLAVORS).map((f) => f.autoFix), [true, true, true]);
+  const md = resultMarkdown({ ...FLAVORS.terraform, autoFix: false }, { blocked: true, checkId: "abc", problems: [{ kind: "CONTROL_FAILED", control: "S3.8", severity: "HIGH", resource: "r", detail: "d", help: null }] });
   assert.match(md, /automatic fix is not available for Terraform/);
   assert.match(md, /\| - \|$/m, "no guidance link, so a dash");
 });
@@ -118,6 +119,26 @@ test("applyEdits: refuses a path outside the root, a non-ts file, a stale edit, 
   assert.equal(fs.readFileSync(file, "utf8"), "const a = 1;\n", "no failed call wrote anything");
 });
 
+test("applyEdits: Terraform edits go to .tf files only, CDK edits to .ts files only", () => {
+  const dir = tmp();
+  const tf = 'resource "x" "y" {\n  a = false\n}\n';
+  fs.writeFileSync(path.join(dir, "main.tf"), tf);
+  fs.writeFileSync(path.join(dir, "main.ts"), "const a = false;\n");
+  fs.writeFileSync(path.join(dir, "terraform.tfvars"), "a = false\n");
+  const at = tf.indexOf("false");
+  const e = (file, start) => ({ file, start, end: start + 5, oldText: "false", newText: "true" });
+  assert.throws(() => applyEdits(dir, [e("main.tf", at)]), /not allowed/, "the default is .ts");
+  assert.throws(() => applyEdits(dir, [e("main.ts", 10)], "tf"), /not allowed/);
+  assert.throws(() => applyEdits(dir, [e("terraform.tfvars", 4)], "tf"), /not allowed/);
+  assert.throws(() => applyEdits(dir, [e("../main.tf", at)], "tf"), /not allowed/);
+  assert.throws(() => applyEdits(dir, [e("main.tf", at)], "sh"), /file type/);
+  assert.throws(() => applyEdits(dir, [e("main.tf", at)], ".*"), /file type/);
+  assert.equal(fs.readFileSync(path.join(dir, "main.tf"), "utf8"), tf, "no failed call wrote anything");
+  const originals = applyEdits(dir, [e("main.tf", at)], "tf");
+  assert.equal(fs.readFileSync(path.join(dir, "main.tf"), "utf8"), tf.replace("false", "true"));
+  assert.equal([...originals.values()][0], tf);
+});
+
 test("applyEdits: a symlink that points outside the root is refused", () => {
   const dir = tmp(); const out = tmp();
   fs.mkdirSync(path.join(dir, "lib"));
@@ -127,19 +148,42 @@ test("applyEdits: a symlink that points outside the root is refused", () => {
   assert.equal(fs.readFileSync(path.join(out, "secret.ts"), "utf8"), "const a = 1;\n");
 });
 
-test("buildRequest: CloudFormation sends the template, CDK the synth plus the source, Terraform the plan", () => {
+test("buildRequest: CloudFormation sends the template, CDK the synth plus the source, Terraform the plan plus the .tf source", () => {
   const root = tmp();
   const w = (p, t) => { fs.mkdirSync(path.dirname(path.join(root, p)), { recursive: true }); fs.writeFileSync(path.join(root, p), t); };
   w("infra/cloudformation/bucket.json", '{"Resources":{}}');
   w("infra/cdk/cdk.out/Stack.template.json", '{"Resources":{"B":{}}}');
   w("infra/cdk/lib/stack.ts", "export {};"); w("infra/cdk/bin/app.ts", "export {};"); w("infra/cdk/lib/types.d.ts", "x"); w("infra/cdk/node_modules/m/i.ts", "x");
   w("infra/terraform/plan.json", '{"format_version":"1.2"}');
-  assert.deepEqual(Object.keys(buildRequest("cloudformation", root).body), ["template"]);
-  const cdk = buildRequest("cdk", root).body;
+  w("infra/terraform/main.tf", "# main"); w("infra/terraform/buckets.tf", "# buckets");
+  w("infra/terraform/ci_local_override.tf", 'provider "aws" { secret_key = "placeholder" }'); w("infra/terraform/override.tf", "# o");
+  w("infra/terraform/terraform.tfvars", "x = 1"); w("infra/terraform/terraform.tfstate", "{}"); w("infra/terraform/.terraform/modules/m/main.tf", "# m");
+  const none = {};
+  assert.deepEqual(Object.keys(buildRequest("cloudformation", root, none).body), ["template"]);
+  const cdk = buildRequest("cdk", root, none).body;
   assert.deepEqual(Object.keys(cdk).sort(), ["source", "template"]);
   assert.deepEqual(Object.keys(cdk.source).sort(), ["bin/app.ts", "lib/stack.ts"], "only lib and bin .ts files, not .d.ts or node_modules");
-  assert.deepEqual(buildRequest("terraform", root).body, { plan: { format_version: "1.2" } });
-  assert.throws(() => buildRequest("pulumi", root), /unknown flavor/);
+  assert.deepEqual(buildRequest("terraform", root, none).body, { plan: { format_version: "1.2" }, source: { "buckets.tf": "# buckets", "main.tf": "# main" } });
+  assert.deepEqual(Object.keys(readTfSource(root)), ["buckets.tf", "main.tf"], "no override file, no tfvars, no state, nothing under .terraform");
+  assert.throws(() => buildRequest("pulumi", root, none), /unknown flavor/);
+  // In a workflow run every flavor also says where the check ran.
+  const env = { GITHUB_REPOSITORY: "octo-org/infra", CHECK_COMMIT: SHA, CHECK_PR: "7" };
+  for (const f of Object.keys(FLAVORS)) assert.deepEqual(buildRequest(f, root, env).body.github, { repository: "octo-org/infra", commit: SHA, pullRequest: 7 }, f);
+});
+
+const SHA = "0123456789abcdef0123456789abcdef01234567";
+test("githubContext: the repository and the commit are needed; a part that is not a plain value is left out, never sent", () => {
+  const env = { GITHUB_REPOSITORY: "octo-org/infra", CHECK_COMMIT: SHA, CHECK_REF: "feature/public-bucket", CHECK_PR: "12", GITHUB_RUN_ID: "9876543210", CHECK_JOB: "predeploy-check (terraform)" };
+  assert.deepEqual(githubContext(env), { repository: "octo-org/infra", commit: SHA, ref: "feature/public-bucket", pullRequest: 12, runId: "9876543210", job: "predeploy-check (terraform)" });
+  assert.deepEqual(githubContext({ GITHUB_REPOSITORY: "octo-org/infra", GITHUB_SHA: SHA }), { repository: "octo-org/infra", commit: SHA }, "the event commit when no head commit is given");
+  // On a pull request GITHUB_SHA is the merge commit. The head commit is the one the pull request shows.
+  assert.equal(githubContext({ ...env, GITHUB_SHA: "f".repeat(40) }).commit, SHA);
+  assert.equal(githubContext({}), undefined, "not in a workflow");
+  assert.equal(githubContext({ ...env, GITHUB_REPOSITORY: "https://evil.example/o/r" }), undefined);
+  assert.equal(githubContext({ ...env, CHECK_COMMIT: "main" }), undefined);
+  const odd = githubContext({ ...env, CHECK_REF: "feat#1 x", CHECK_PR: "12; rm", GITHUB_RUN_ID: "1/../2", CHECK_JOB: "<b>" });
+  assert.deepEqual(odd, { repository: "octo-org/infra", commit: SHA }, "an odd branch name does not fail the check; it is not sent");
+  assert.equal(githubContext({ ...env, CHECK_REF: "a/../b" }).ref, undefined);
 });
 
 test("buildRequest: CDK fails closed when there is not exactly one synthesized template", () => {

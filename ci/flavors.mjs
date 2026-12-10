@@ -1,14 +1,15 @@
 // The three infrastructure-as-code flavors the check supports, and how each one becomes a check request.
 //   cloudformation  a template file                      -> { template }
 //   cdk             the synthesized template + the source -> { template, source }   (the source lets the service suggest an edit)
-//   terraform       the JSON of a terraform plan          -> { plan }
-// `autoFix` says whether the service can propose a verified fix for the flavor today.
+//   terraform       the JSON of a terraform plan + the source -> { plan, source }
+// `autoFix` says whether the service can propose a fix for the flavor today. A fix is kept only when the patched change
+// passes the check again.
 import fs from "node:fs";
 import path from "node:path";
 
 export const FLAVORS = {
   cloudformation: { key: "cloudformation", name: "CloudFormation", dir: "infra/cloudformation", autoFix: true },
-  terraform: { key: "terraform", name: "Terraform", dir: "infra/terraform", autoFix: false },
+  terraform: { key: "terraform", name: "Terraform", dir: "infra/terraform", autoFix: true },
   cdk: { key: "cdk", name: "CDK", dir: "infra/cdk", autoFix: true },
 };
 
@@ -32,6 +33,36 @@ export function readCdkSource(root = ".") {
   return out;
 }
 
+/**
+ * The .tf files in infra/terraform, as { "main.tf": text }, paths relative to infra/terraform. An override file
+ * (*_override.tf, override.tf) is left out: the plan step writes one with placeholder credentials.
+ */
+export function readTfSource(root = ".") {
+  const dir = path.join(root, FLAVORS.terraform.dir);
+  const out = {};
+  for (const f of fs.readdirSync(dir).sort()) {
+    if (/^[\w.-]+\.tf$/.test(f) && !/(^|_)override\.tf$/.test(f)) out[f] = fs.readFileSync(path.join(dir, f), "utf8");
+  }
+  return out;
+}
+
+/**
+ * Where this check runs, for the service to store with the result: the repository, the commit, and when they are plain
+ * values the branch, the pull request number, the workflow run and the job. Undefined outside GitHub Actions. A value
+ * that is not plain is left out, so an odd branch name never makes the check fail.
+ */
+export function githubContext(env = process.env) {
+  const repository = env.GITHUB_REPOSITORY;
+  const commit = env.CHECK_COMMIT ?? env.GITHUB_SHA;
+  if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}$/.test(repository ?? "") || !/^[0-9a-f]{40}$/.test(commit ?? "")) return undefined;
+  const g = { repository, commit };
+  if (/^[\w./-]{1,200}$/.test(env.CHECK_REF ?? "") && !env.CHECK_REF.split("/").includes("..")) g.ref = env.CHECK_REF;
+  if (/^[1-9][0-9]{0,8}$/.test(env.CHECK_PR ?? "")) g.pullRequest = Number(env.CHECK_PR);
+  if (/^[1-9][0-9]{0,18}$/.test(env.GITHUB_RUN_ID ?? "")) g.runId = env.GITHUB_RUN_ID;
+  if (/^[\w .()-]{1,100}$/.test(env.CHECK_JOB ?? "")) g.job = env.CHECK_JOB;
+  return g;
+}
+
 /** The synthesized stack template. Exactly one is expected; anything else is an error so the check fails closed. */
 export function readCdkTemplate(root = ".") {
   const out = path.join(root, CDK_OUT);
@@ -41,16 +72,18 @@ export function readCdkTemplate(root = ".") {
 }
 
 /** Build the request body for one flavor. `file` is what the pull request comment names. */
-export function buildRequest(flavor, root = ".") {
+export function buildRequest(flavor, root = ".", env = process.env) {
+  const github = githubContext(env);
+  const withGithub = (body) => (github ? { ...body, github } : body);
   if (flavor === "cloudformation") {
-    return { file: CFN_TEMPLATE, body: { template: fs.readFileSync(path.join(root, CFN_TEMPLATE), "utf8") } };
+    return { file: CFN_TEMPLATE, body: withGithub({ template: fs.readFileSync(path.join(root, CFN_TEMPLATE), "utf8") }) };
   }
   if (flavor === "cdk") {
     const t = readCdkTemplate(root);
-    return { file: FLAVORS.cdk.dir, body: { template: t.text, source: readCdkSource(root) } };
+    return { file: FLAVORS.cdk.dir, body: withGithub({ template: t.text, source: readCdkSource(root) }) };
   }
   if (flavor === "terraform") {
-    return { file: FLAVORS.terraform.dir, body: { plan: JSON.parse(fs.readFileSync(path.join(root, TF_PLAN), "utf8")) } };
+    return { file: FLAVORS.terraform.dir, body: withGithub({ plan: JSON.parse(fs.readFileSync(path.join(root, TF_PLAN), "utf8")), source: readTfSource(root) }) };
   }
   throw new Error(`unknown flavor ${String(flavor)}`);
 }

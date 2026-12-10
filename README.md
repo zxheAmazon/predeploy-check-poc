@@ -7,7 +7,7 @@ It supports three infrastructure-as-code flavors, each with its own folder and i
 |---|---|---|---|
 | CloudFormation | `infra/cloudformation` | the template file | yes |
 | CDK | `infra/cdk` | the synthesized template, plus the TypeScript source for fix suggestions | yes (edits the source) |
-| Terraform | `infra/terraform` | the JSON of `terraform plan` | not yet: blocked with guidance |
+| Terraform | `infra/terraform` | the JSON of `terraform plan`, plus the `.tf` source for fix suggestions | yes (edits the source) |
 
 ## What happens on a pull request
 
@@ -16,8 +16,9 @@ It supports three infrastructure-as-code flavors, each with its own folder and i
 2. Each job sends its change to a check service, which evaluates the security controls enabled for the target account.
 3. **PASSED**: the check is green.
 4. **BLOCKED**: the check fails, the reason and a guidance link are posted on the pull request (one comment per flavor,
-   updated in place on a rerun), and for CloudFormation and CDK a bot opens a second pull request with a fix into the
-   same branch. The fix was checked again before the bot proposed it.
+   updated in place on a rerun), and a bot opens a second pull request with a fix into the same branch. The bot applies
+   the fix, builds the change again (a synth or a plan), and checks it again. It opens the pull request only when that
+   second check passes. When the service has no fix for the code as written, the comment and its guidance link remain.
 5. Merge the fix pull request. The check on the first pull request runs again and passes.
 
 ## How it is wired
@@ -25,7 +26,11 @@ It supports three infrastructure-as-code flavors, each with its own folder and i
 - **No stored cloud key.** The workflow gets short-lived credentials through GitHub OIDC. The cloud role can call the
   check service and nothing else, and it trusts only this repository.
 - **The Terraform plan and the CDK synth run before any credential exists.** Terraform plans with placeholder
-  credentials and makes no provider API call.
+  credentials and makes no provider API call. The fix step plans again after the credential step; `ci/terraform-plan.sh`
+  removes the cloud credentials from its own process first.
+- **Each check says where it ran.** The workflow sends the repository, the commit, the branch, the pull request number
+  and the workflow run with the request. The service stores them with the result, so a console can list the check with
+  a link to the pull request.
 - **The check fails closed.** If the check cannot run, the job fails and the pull request cannot merge.
 - **The fix bot is a GitHub App** with two permissions on this repository: contents (write) and pull requests (write).
   It opens pull requests. It does not merge them.
@@ -39,6 +44,7 @@ It supports three infrastructure-as-code flavors, each with its own folder and i
 | `ci/flavors.mjs` | The flavors and how each becomes a check request |
 | `ci/predeploy-check.mjs` | Calls the check, writes the result, sets the exit code |
 | `ci/propose-fix.mjs` | Gets a fix, applies it, checks the patched change again |
+| `ci/terraform-plan.sh` | Plans the Terraform change with placeholder credentials and writes `plan.json` |
 | `ci/post-comment.sh` | Posts or updates the flavor's comment on the pull request |
 | `ci/open-fix-pr.sh` | Opens the fix pull request as the bot |
 | `ci/lib.mjs` | Signed API call, result summary, fix appliers |

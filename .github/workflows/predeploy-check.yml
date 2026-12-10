@@ -2,8 +2,8 @@ name: predeploy-check
 
 # On every pull request: check the infrastructure change before it can deploy, once per infrastructure flavor.
 #   PASSED  -> the check is green for that flavor.
-#   BLOCKED -> the check fails, the reason is posted on the pull request, and (CloudFormation and CDK) the fix bot opens
-#              a pull request with a verified fix into the same branch. Terraform is blocked with guidance only.
+#   BLOCKED -> the check fails, the reason is posted on the pull request, and the fix bot opens a pull request with a
+#              verified fix into the same branch.
 # All three flavors always run, so a pull request that touches only one still reports every required check.
 on:
   pull_request:
@@ -50,25 +50,9 @@ jobs:
         uses: hashicorp/setup-terraform@v3
         with:
           terraform_wrapper: false
-      # The file name must end in _override.tf: Terraform merges such a file over main.tf. Any other name is a duplicate provider.
       - name: Plan the Terraform change
         if: matrix.flavor == 'terraform'
-        working-directory: infra/terraform
-        run: |
-          cat > ci_local_override.tf <<'EOF'
-          provider "aws" {
-            region                      = "us-east-1"
-            access_key                  = "placeholder"
-            secret_key                  = "placeholder"
-            skip_credentials_validation = true
-            skip_requesting_account_id  = true
-            skip_metadata_api_check     = true
-          }
-          EOF
-          terraform init -input=false -no-color
-          terraform plan -input=false -no-color -out=tfplan
-          terraform show -json tfplan > plan.json
-          rm -f ci_local_override.tf tfplan
+        run: bash ci/terraform-plan.sh
 
       - name: Get short-lived credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v4
@@ -77,10 +61,16 @@ jobs:
           aws-region: us-east-1
           mask-aws-account-id: true
 
+      # CHECK_* say where this check ran. The service stores them with the result, so a console can link the check to
+      # this pull request, commit and workflow run.
       - name: Pre-deployment security check
         id: check
         env:
           CHECK_API_URL: ${{ secrets.CHECK_API_URL }}
+          CHECK_COMMIT: ${{ github.event.pull_request.head.sha }}
+          CHECK_REF: ${{ github.head_ref }}
+          CHECK_PR: ${{ github.event.pull_request.number }}
+          CHECK_JOB: predeploy-check (${{ matrix.flavor }})
         run: node ci/predeploy-check.mjs "${{ matrix.flavor }}"
 
       - name: Post the result on the pull request
@@ -95,10 +85,14 @@ jobs:
       # A blocked change from this repository (not a fork, and not a fix branch itself) gets a proposed fix.
       - name: Propose a fix
         id: fix
-        if: failure() && steps.check.outputs.verdict == 'BLOCKED' && matrix.flavor != 'terraform' && github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.head_ref, 'predeploy-fix/')
+        if: failure() && steps.check.outputs.verdict == 'BLOCKED' && github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.head_ref, 'predeploy-fix/')
         env:
           CHECK_API_URL: ${{ secrets.CHECK_API_URL }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          CHECK_COMMIT: ${{ github.event.pull_request.head.sha }}
+          CHECK_REF: ${{ github.head_ref }}
+          CHECK_PR: ${{ github.event.pull_request.number }}
+          CHECK_JOB: predeploy-check (${{ matrix.flavor }}) proposed fix
         run: node ci/propose-fix.mjs "${{ matrix.flavor }}"
 
       - name: Get a token for the fix bot

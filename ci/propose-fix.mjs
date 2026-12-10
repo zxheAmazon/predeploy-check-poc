@@ -2,7 +2,7 @@
 // Propose a verified fix for a change the pre-deployment check blocked.
 //   cloudformation  ask the service for a fix plan, apply it to the template file.
 //   cdk             apply the service's source edits to the TypeScript, synthesize again.
-//   terraform       not supported by the service yet: the check blocks with guidance and no fix is proposed.
+//   terraform       apply the service's source edits to the .tf files, plan again.
 // In every flavor the patched change is checked again, and only a patched change that PASSES is kept.
 // Writes the changed files in place, fix-summary.md (the pull request body) and fix-title.txt, and sets the step output
 // `changed=true`. On any doubt it puts everything back, changes nothing, and exits non-zero: no pull request is better
@@ -11,11 +11,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fixPlan, applyOps, applyEdits, check, summarize, setOutput } from "./lib.mjs";
-import { FLAVORS, CFN_TEMPLATE, buildRequest } from "./flavors.mjs";
+import { FLAVORS, CFN_TEMPLATE, buildRequest, githubContext } from "./flavors.mjs";
 
 const key = process.argv[2];
 const F = FLAVORS[key];
-if (!F) { console.error("usage: node ci/propose-fix.mjs <cloudformation|cdk>"); process.exit(2); }
+if (!F) { console.error("usage: node ci/propose-fix.mjs <cloudformation|cdk|terraform>"); process.exit(2); }
 if (!F.autoFix) { console.log(`No automatic fix is available for ${F.name} yet.`); process.exit(3); }
 
 const give = (msg) => { console.log(msg); process.exit(3); };
@@ -35,7 +35,8 @@ if (key === "cloudformation") {
   if (!steps.length || plan.after?.action !== "ALLOW" || (plan.residual ?? []).length) give("The service has no complete fix for this change. No pull request is opened.");
   const patchedText = JSON.stringify(applyOps(JSON.parse(original), steps.flatMap((s) => s.ops ?? [])), null, 2) + "\n";
   if (patchedText === original) give("The plan changes nothing in this file.");
-  const recheck = summarize(check({ template: patchedText }));
+  const github = githubContext();
+  const recheck = summarize(check({ template: patchedText, ...(github ? { github } : {}) }));
   if (recheck.blocked) give("The patched template still fails the check. No pull request is opened.");
   fs.writeFileSync(CFN_TEMPLATE, patchedText);
   changedFiles = [CFN_TEMPLATE];
@@ -45,7 +46,13 @@ if (key === "cloudformation") {
   recheckId = recheck.checkId;
 }
 
-if (key === "cdk") {
+// CDK and Terraform: the service's edits are on the source. Build the change again from the patched source (a synth, or
+// a plan) and check that. The edits are for .ts files in CDK and for .tf files in Terraform, nothing else.
+const SOURCE_FLAVOR = {
+  cdk: { ext: "ts", build: (root) => execFileSync("npx", ["cdk", "synth", "--quiet"], { cwd: root, stdio: "pipe", timeout: 180000 }) },
+  terraform: { ext: "tf", build: () => execFileSync("bash", ["ci/terraform-plan.sh"], { stdio: "pipe", timeout: 180000 }) },
+};
+if (SOURCE_FLAVOR[key]) {
   const root = F.dir;
   const decision = JSON.parse(fs.readFileSync("decision.json", "utf8"));
   const failed = decision.reasons.filter((r) => r.kind === "CONTROL_FAILED");
@@ -53,12 +60,12 @@ if (key === "cdk") {
   const covered = new Set(recs.map((r) => `${r.controlId}|${r.resource}`));
   if (!failed.length || failed.some((r) => !covered.has(`${r.controlId}|${r.resource}`))) give("The service has no source edit for every failed control. No pull request is opened.");
 
-  // Apply the edits to the source, synthesize, check again. Put the source back unless the result passes.
-  const originals = applyEdits(root, recs.flatMap((r) => r.edits));
+  // Apply the edits to the source, build again, check again. Put the source back unless the result passes.
+  const originals = applyEdits(root, recs.flatMap((r) => r.edits), SOURCE_FLAVOR[key].ext);
   const restore = () => { for (const [file, text] of originals) fs.writeFileSync(file, text); };
   try {
-    execFileSync("npx", ["cdk", "synth", "--quiet"], { cwd: root, stdio: "pipe", timeout: 180000 });
-    const recheck = summarize(check(buildRequest("cdk").body));
+    SOURCE_FLAVOR[key].build(root);
+    const recheck = summarize(check(buildRequest(key).body));
     if (recheck.blocked) { restore(); give("The patched source still fails the check. No pull request is opened."); }
     recheckId = recheck.checkId;
   } catch (e) {
