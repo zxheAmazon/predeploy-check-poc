@@ -4,8 +4,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { summarize, resultMarkdown, applyOps, applyEdits, check, marker, fixPlan } from "./lib.mjs";
-import { FLAVORS, buildRequest, githubContext, readTfSource } from "./flavors.mjs";
+import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
+import { summarize, resultMarkdown, applyOps, applyEdits, check, marker, fixPlan, controlSetPhrase } from "./lib.mjs";
+import { FLAVORS, buildRequest, githubContext, readTfSource, requestOptions, resolveTargetPath } from "./flavors.mjs";
 
 const TEMPLATE = { Resources: { Bucket: { Type: "AWS::S3::Bucket", Properties: {
   PublicAccessBlockConfiguration: { BlockPublicAcls: false, BlockPublicPolicy: false, IgnorePublicAcls: false, RestrictPublicBuckets: false } } } } };
@@ -158,14 +160,15 @@ test("buildRequest: CloudFormation sends the template, CDK the synth plus the so
   w("infra/terraform/main.tf", "# main"); w("infra/terraform/buckets.tf", "# buckets");
   w("infra/terraform/ci_local_override.tf", 'provider "aws" { secret_key = "placeholder" }'); w("infra/terraform/override.tf", "# o");
   w("infra/terraform/terraform.tfvars", "x = 1"); w("infra/terraform/terraform.tfstate", "{}"); w("infra/terraform/.terraform/modules/m/main.tf", "# m");
-  const none = {};
-  assert.deepEqual(Object.keys(buildRequest("cloudformation", root, none).body), ["template"]);
-  const cdk = buildRequest("cdk", root, none).body;
+  // `controls: default` leaves the optional fields out, so each assertion below is the flavor's own payload.
+  const plain = { CHECK_CONTROLS: "default" };
+  assert.deepEqual(Object.keys(buildRequest("cloudformation", root, plain).body), ["template"]);
+  const cdk = buildRequest("cdk", root, plain).body;
   assert.deepEqual(Object.keys(cdk).sort(), ["source", "template"]);
   assert.deepEqual(Object.keys(cdk.source).sort(), ["bin/app.ts", "lib/stack.ts"], "only lib and bin .ts files, not .d.ts or node_modules");
-  assert.deepEqual(buildRequest("terraform", root, none).body, { plan: { format_version: "1.2" }, source: { "buckets.tf": "# buckets", "main.tf": "# main" } });
+  assert.deepEqual(buildRequest("terraform", root, plain).body, { plan: { format_version: "1.2" }, source: { "buckets.tf": "# buckets", "main.tf": "# main" } });
   assert.deepEqual(Object.keys(readTfSource(root)), ["buckets.tf", "main.tf"], "no override file, no tfvars, no state, nothing under .terraform");
-  assert.throws(() => buildRequest("pulumi", root, none), /unknown flavor/);
+  assert.throws(() => buildRequest("pulumi", root, plain), /unknown flavor/);
   // In a workflow run every flavor also says where the check ran.
   const env = { GITHUB_REPOSITORY: "octo-org/infra", CHECK_COMMIT: SHA, CHECK_PR: "7" };
   for (const f of Object.keys(FLAVORS)) assert.deepEqual(buildRequest(f, root, env).body.github, { repository: "octo-org/infra", commit: SHA, pullRequest: 7 }, f);
@@ -184,6 +187,179 @@ test("githubContext: the repository and the commit are needed; a part that is no
   const odd = githubContext({ ...env, CHECK_REF: "feat#1 x", CHECK_PR: "12; rm", GITHUB_RUN_ID: "1/../2", CHECK_JOB: "<b>" });
   assert.deepEqual(odd, { repository: "octo-org/infra", commit: SHA }, "an odd branch name does not fail the check; it is not sent");
   assert.equal(githubContext({ ...env, CHECK_REF: "a/../b" }).ref, undefined);
+});
+
+test("resolveTargetPath: an empty path gives this repository's layout; a custom path is kept; an unknown flavor is refused", () => {
+  assert.equal(resolveTargetPath("cloudformation", ""), "infra/cloudformation/bucket.json");
+  assert.equal(resolveTargetPath("cdk", undefined), "infra/cdk");
+  assert.equal(resolveTargetPath("terraform", null), "infra/terraform");
+  assert.equal(resolveTargetPath("terraform", "  "), "infra/terraform", "whitespace is empty");
+  assert.equal(resolveTargetPath("terraform", "stacks/network"), "stacks/network");
+  assert.equal(resolveTargetPath("terraform", "stacks/network/"), "stacks/network", "a trailing slash is dropped");
+  assert.equal(resolveTargetPath("cloudformation", "templates/db.yaml"), "templates/db.yaml");
+  assert.equal(resolveTargetPath("terraform", "a..b"), "a..b", "two dots inside a name are not a walk up");
+  assert.throws(() => resolveTargetPath("pulumi", "x"), /unknown flavor/);
+});
+
+test("resolveTargetPath: refuses an absolute path and a path that walks out of the repository", () => {
+  for (const bad of ["/etc", "/etc/passwd", "C:\\windows", "..", "../secrets", "a/../../b", "infra/..", "./../x"]) {
+    assert.throws(() => resolveTargetPath("terraform", bad), /must be relative|must not contain/, bad);
+  }
+});
+
+test("buildRequest: a custom path decides what each flavor reads and what the comment names", () => {
+  const root = tmp();
+  const w = (p, t) => { fs.mkdirSync(path.dirname(path.join(root, p)), { recursive: true }); fs.writeFileSync(path.join(root, p), t); };
+  w("templates/db.json", '{"Resources":{"Db":{}}}');
+  w("stacks/net/cdk.out/Net.template.json", '{"Resources":{"Vpc":{}}}');
+  w("stacks/net/lib/net.ts", "export const a = 1;");
+  w("stacks/net/bin/app.ts", "export const b = 2;");
+  w("live/plan.json", '{"format_version":"1.3"}');
+  w("live/main.tf", "# live");
+  w("live/ci_local_override.tf", "# override");
+  // The default layout is untouched and unused, so a wrong read would be visible.
+  w("infra/cloudformation/bucket.json", '{"Resources":{"WRONG":{}}}');
+
+  const cfn = buildRequest("cloudformation", root, { CHECK_PATH: "templates/db.json", CHECK_CONTROLS: "default" });
+  assert.equal(cfn.file, "templates/db.json");
+  assert.deepEqual(JSON.parse(cfn.body.template), { Resources: { Db: {} } });
+
+  const cdk = buildRequest("cdk", root, { CHECK_PATH: "stacks/net", CHECK_CONTROLS: "default" });
+  assert.equal(cdk.file, "stacks/net");
+  assert.deepEqual(JSON.parse(cdk.body.template), { Resources: { Vpc: {} } });
+  assert.deepEqual(Object.keys(cdk.body.source).sort(), ["bin/app.ts", "lib/net.ts"]);
+
+  const tf = buildRequest("terraform", root, { CHECK_PATH: "live", CHECK_CONTROLS: "default" });
+  assert.equal(tf.file, "live");
+  assert.deepEqual(tf.body, { plan: { format_version: "1.3" }, source: { "main.tf": "# live" } }, "no override file");
+
+  // The options and the path are independent.
+  const both = buildRequest("terraform", root, { CHECK_PATH: "live", CHECK_MODE: "audit" });
+  assert.equal(both.body.enabledControls, "live");
+  assert.equal(both.body.mode, "AUDIT");
+});
+
+test("buildRequest: a refused path stops the request, so nothing unchecked is sent", () => {
+  const root = tmp();
+  for (const bad of ["/etc/passwd", "../outside", "a/../../b"]) {
+    for (const f of Object.keys(FLAVORS)) {
+      assert.throws(() => buildRequest(f, root, { CHECK_PATH: bad }), /must be relative|must not contain/, `${f} ${bad}`);
+    }
+  }
+});
+
+test("predeploy-check: a refused path fails the job closed in both modes and says why", () => {
+  const script = path.join(path.dirname(fileURLToPath(import.meta.url)), "predeploy-check.mjs");
+  for (const CHECK_MODE of ["enforce", "audit"]) {
+    for (const CHECK_PATH of ["../outside", "/etc/passwd"]) {
+      const dir = tmp();
+      const r = spawnSync(process.execPath, [script, "terraform"], { cwd: dir, encoding: "utf8",
+        env: { ...process.env, CHECK_PATH, CHECK_MODE, GITHUB_OUTPUT: "", GITHUB_STEP_SUMMARY: "" } });
+      assert.equal(r.status, 2, `${CHECK_MODE} ${CHECK_PATH}: the job must fail closed`);
+      assert.match(r.stdout, /NOT CHECKED/);
+      assert.match(r.stdout, /must not contain \.\.|must be relative/);
+      assert.match(fs.readFileSync(path.join(dir, "check-result.md"), "utf8"), /NOT CHECKED/, "the pull request is told");
+    }
+  }
+});
+
+test("resultMarkdown: names the path that was checked, and this repository's default when none is given", () => {
+  const s = { blocked: false, controlSet: null, checkId: "abc", problems: [] };
+  assert.match(resultMarkdown(FLAVORS.terraform, s, "live/network"), /`live\/network` was checked before deploy/);
+  assert.match(resultMarkdown(FLAVORS.terraform, s), /`infra\/terraform` was checked before deploy/);
+  assert.match(resultMarkdown(FLAVORS.cloudformation, s), /`infra\/cloudformation\/bucket\.json` was checked before deploy/);
+});
+
+test("requestOptions: live is the default and asks for the account's enabled controls; default asks for nothing; an unknown value is refused", () => {
+  assert.deepEqual(requestOptions({}), { enabledControls: "live" }, "the default");
+  assert.deepEqual(requestOptions({ CHECK_CONTROLS: "" }), { enabledControls: "live" }, "an empty input is the default");
+  assert.deepEqual(requestOptions({ CHECK_CONTROLS: " LIVE " }), { enabledControls: "live" });
+  assert.deepEqual(requestOptions({ CHECK_CONTROLS: "default" }), {});
+  assert.throws(() => requestOptions({ CHECK_CONTROLS: "all" }), /unknown controls all/);
+});
+
+test("buildRequest: every flavor asks for the account's enabled controls by default, and drops the field for controls=default", () => {
+  const root = tmp();
+  const w = (p, t) => { fs.mkdirSync(path.dirname(path.join(root, p)), { recursive: true }); fs.writeFileSync(path.join(root, p), t); };
+  w("infra/cloudformation/bucket.json", '{"Resources":{}}');
+  w("infra/cdk/cdk.out/Stack.template.json", '{"Resources":{}}');
+  w("infra/terraform/plan.json", '{"format_version":"1.2"}');
+  w("infra/terraform/main.tf", "# main");
+  for (const f of Object.keys(FLAVORS)) {
+    assert.equal(buildRequest(f, root, {}).body.enabledControls, "live", f);
+    assert.equal("enabledControls" in buildRequest(f, root, { CHECK_CONTROLS: "default" }).body, false, f);
+  }
+});
+
+test("controlSetPhrase: names the account's controls or the default set; an answer without the field reports nothing", () => {
+  const d = (policySource) => ({ controls: { policySource } });
+  assert.equal(controlSetPhrase(d("securityhub:BatchGetSecurityControls")), "the controls this account has enabled in Security Hub");
+  assert.equal(controlSetPhrase(d("poc default controls")), "the default control set");
+  for (const missing of [{}, { controls: {} }, d(""), d("  "), d(null), d(7), d("something else")]) {
+    assert.equal(controlSetPhrase(missing), null, JSON.stringify(missing));
+  }
+});
+
+test("resultMarkdown: the comment says which control set decided, and says 'not reported' when the answer has none", () => {
+  const F = FLAVORS.terraform;
+  const s = (controlSet) => ({ blocked: false, controlSet, checkId: "abc", problems: [] });
+  assert.match(resultMarkdown(F, s("the controls this account has enabled in Security Hub")),
+    /`infra\/terraform` was checked before deploy against the controls this account has enabled in Security Hub\./);
+  assert.match(resultMarkdown(F, s("the default control set")), /was checked before deploy against the default control set\./);
+  assert.match(resultMarkdown(F, s(null)), /was checked before deploy\. The control set is not reported\./);
+  assert.doesNotMatch(resultMarkdown(F, s(null)), /enabled for the target account/, "the old claim is gone");
+});
+
+test("requestOptions: audit sends mode AUDIT; enforce is the default and sends no mode; an unknown mode is refused", () => {
+  assert.equal("mode" in requestOptions({}), false, "enforce is the default");
+  assert.equal("mode" in requestOptions({ CHECK_MODE: "enforce" }), false);
+  assert.equal(requestOptions({ CHECK_MODE: "audit" }).mode, "AUDIT");
+  assert.equal(requestOptions({ CHECK_MODE: " AUDIT " }).mode, "AUDIT");
+  assert.deepEqual(requestOptions({ CHECK_MODE: "audit", CHECK_CONTROLS: "default" }), { mode: "AUDIT" });
+  assert.throws(() => requestOptions({ CHECK_MODE: "warn" }), /unknown mode warn/);
+});
+
+test("summarize: enforce mode is unchanged; audit mode denies and still passes the job", () => {
+  const deny = { evaluatedAction: "DENY", decisionId: "x", reasons: [{ kind: "CONTROL_FAILED", controlId: "S3.8", severity: "HIGH", resource: "B", detail: "d" }] };
+  // Enforce: the service enforces its own verdict, or reports no enforcement at all. Both fail the job.
+  for (const d of [deny, { ...deny, enforcementAction: "DENY", enforcementMode: "ENFORCE" }]) {
+    const s = summarize(d);
+    assert.deepEqual([s.blocked, s.denied, s.audit], [true, true, false]);
+  }
+  // Audit: the controls deny, the service allows. The job passes and the problems are still listed.
+  const audit = summarize({ ...deny, enforcementAction: "ALLOW", enforcementMode: "AUDIT" });
+  assert.deepEqual([audit.blocked, audit.denied, audit.audit], [false, true, true]);
+  assert.equal(audit.problems.length, 1, "the failed controls are still listed");
+  // An allowed change is never an audit case, in either mode.
+  for (const enforcementAction of ["ALLOW", undefined]) {
+    const s = summarize({ evaluatedAction: "ALLOW", decisionId: "x", reasons: [], enforcementAction });
+    assert.deepEqual([s.blocked, s.denied, s.audit], [false, false, false]);
+  }
+});
+
+test("resultMarkdown: audit mode says the change would be blocked and lists the controls; enforce still says cannot merge", () => {
+  const F = FLAVORS.terraform;
+  const problems = [{ kind: "CONTROL_FAILED", control: "S3.8", severity: "HIGH", resource: "B", detail: "d", help: null }];
+  const audit = resultMarkdown(F, { blocked: false, denied: true, audit: true, controlSet: null, checkId: "abc", problems });
+  assert.match(audit, /WOULD BE BLOCKED \(audit mode\)/);
+  assert.match(audit, /would be blocked/);
+  assert.match(audit, /does not fail the job/);
+  assert.match(audit, /\| S3\.8 \| HIGH \| `B` \|/, "the failed controls are listed as in enforce mode");
+  assert.doesNotMatch(audit, /❌/);
+  const enforce = resultMarkdown(F, { blocked: true, denied: true, audit: false, controlSet: null, checkId: "abc", problems });
+  assert.match(enforce, /❌ BLOCKED/);
+  assert.match(enforce, /cannot merge/);
+  assert.doesNotMatch(enforce, /audit mode/);
+  const pass = resultMarkdown(F, { blocked: false, denied: false, audit: false, controlSet: null, checkId: "abc", problems: [] });
+  assert.match(pass, /✅ PASSED/);
+  assert.doesNotMatch(pass, /would be blocked/);
+});
+
+test("summarize: carries the control set the decision reports", () => {
+  const base = { evaluatedAction: "ALLOW", decisionId: "x", reasons: [] };
+  assert.equal(summarize({ ...base, controls: { policySource: "securityhub:BatchGetSecurityControls" } }).controlSet,
+    "the controls this account has enabled in Security Hub");
+  assert.equal(summarize(base).controlSet, null);
 });
 
 test("buildRequest: CDK fails closed when there is not exactly one synthesized template", () => {

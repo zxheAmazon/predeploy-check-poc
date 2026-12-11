@@ -1,0 +1,170 @@
+name: Pre-deployment security check
+description: >-
+  Check an infrastructure change before it can deploy, against the security controls the target cloud account has
+  enabled. Posts the result on the pull request, and can propose a verified fix.
+
+# A composite action cannot read repository secrets, so the caller passes the role, the API URL and the fix bot's
+# private key as inputs. No input value is printed: every step reads the values from the environment, and the
+# validation messages name the input, never its value.
+inputs:
+  flavor:
+    description: "The infrastructure-as-code flavor: cloudformation, cdk or terraform."
+    required: true
+  path:
+    description: >-
+      What to check, relative to the repository root. The template file for cloudformation; the directory for cdk and
+      terraform. Empty uses this repository's own layout. An absolute path, or a path with .., is refused.
+    required: false
+    default: ""
+  mode:
+    description: "enforce (a denied change fails the job) or audit (a denied change only warns)."
+    required: false
+    default: enforce
+  controls:
+    description: >-
+      live (the security controls the target account has enabled) or default (the service's own fixed default set).
+    required: false
+    default: live
+  aws-role-arn:
+    description: "The cloud role the job assumes through OIDC. Pass a repository secret."
+    required: true
+  check-api-url:
+    description: "The base URL of the check service. Pass a repository secret."
+    required: true
+  aws-region:
+    description: "The region the request to the check service is signed for."
+    required: false
+    default: us-east-1
+  fix-app-id:
+    description: >-
+      The GitHub App that opens the fix pull request. Leave empty to open no fix pull request; the result comment on
+      the pull request stays.
+    required: false
+    default: ""
+  fix-app-private-key:
+    description: >-
+      The private key of that GitHub App. Pass a repository secret. Leave empty to open no fix pull request.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: "20"
+
+    # One source of truth for the paths: the scripts own the defaults and the path rules. A refused path fails here,
+    # before anything is built. The scripts come from the action, not from the caller's workspace, so this action
+    # works from another repository.
+    - name: Resolve what to check
+      id: target
+      shell: bash
+      env:
+        FLAVOR: ${{ inputs.flavor }}
+        CHECK_PATH: ${{ inputs.path }}
+        CHECK_MODE: ${{ inputs.mode }}
+        CHECK_CONTROLS: ${{ inputs.controls }}
+      run: |
+        set -euo pipefail
+        scripts="$(cd "${GITHUB_ACTION_PATH}/../../.." && pwd)/ci"
+        if [ ! -f "${scripts}/predeploy-check.mjs" ]; then
+          echo "the check scripts were not found under the action"
+          exit 1
+        fi
+        echo "scripts=${scripts}" >> "$GITHUB_OUTPUT"
+        echo "path=$(node "${scripts}/target-path.mjs" "$FLAVOR")" >> "$GITHUB_OUTPUT"
+
+    # CDK: synthesize the template the check evaluates. No cloud credentials are needed or present at this point.
+    - name: Synthesize the CDK app
+      if: ${{ inputs.flavor == 'cdk' }}
+      shell: bash
+      working-directory: ${{ steps.target.outputs.path }}
+      run: |
+        npm ci --ignore-scripts --no-audit --no-fund
+        npx cdk synth --quiet
+
+    # Terraform: plan locally with placeholder credentials and no provider API calls, then export the plan as JSON.
+    # The plan is what the check evaluates. No real credential is present at this point.
+    - name: Set up Terraform
+      if: ${{ inputs.flavor == 'terraform' }}
+      uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_wrapper: false
+    - name: Plan the Terraform change
+      if: ${{ inputs.flavor == 'terraform' }}
+      shell: bash
+      run: bash "${{ steps.target.outputs.scripts }}/terraform-plan.sh" "${{ steps.target.outputs.path }}"
+
+    - name: Get short-lived credentials (OIDC)
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        role-to-assume: ${{ inputs.aws-role-arn }}
+        aws-region: ${{ inputs.aws-region }}
+        mask-aws-account-id: true
+
+    # CHECK_* say where this check ran. The service stores them with the result, so a console can link the check to
+    # this pull request, commit and workflow run.
+    - name: Pre-deployment security check
+      id: check
+      shell: bash
+      env:
+        CHECK_API_URL: ${{ inputs.check-api-url }}
+        CHECK_PATH: ${{ inputs.path }}
+        CHECK_MODE: ${{ inputs.mode }}
+        CHECK_CONTROLS: ${{ inputs.controls }}
+        CHECK_COMMIT: ${{ github.event.pull_request.head.sha }}
+        CHECK_REF: ${{ github.head_ref }}
+        CHECK_PR: ${{ github.event.pull_request.number }}
+        CHECK_JOB: predeploy-check (${{ inputs.flavor }})
+      run: node "${{ steps.target.outputs.scripts }}/predeploy-check.mjs" "${{ inputs.flavor }}"
+
+    - name: Post the result on the pull request
+      if: ${{ always() && hashFiles('check-result.md') != '' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        REPO: ${{ github.repository }}
+        FLAVOR: ${{ inputs.flavor }}
+      run: bash "${{ steps.target.outputs.scripts }}/post-comment.sh"
+
+    # A denied change from this repository (not a fork, and not a fix branch itself) gets a proposed fix. The
+    # condition reads `evaluated`, what the controls say, so audit mode also proposes a fix. `evaluated` is unset when
+    # the check could not run, so a job that failed closed proposes nothing. With no fix bot, no fix is proposed.
+    - name: Propose a fix
+      id: fix
+      if: ${{ !cancelled() && steps.check.outputs.evaluated == 'DENY' && github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.head_ref, 'predeploy-fix/') && inputs.fix-app-id != '' && inputs.fix-app-private-key != '' }}
+      shell: bash
+      env:
+        CHECK_API_URL: ${{ inputs.check-api-url }}
+        CHECK_PATH: ${{ inputs.path }}
+        CHECK_MODE: ${{ inputs.mode }}
+        CHECK_CONTROLS: ${{ inputs.controls }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        CHECK_COMMIT: ${{ github.event.pull_request.head.sha }}
+        CHECK_REF: ${{ github.head_ref }}
+        CHECK_PR: ${{ github.event.pull_request.number }}
+        CHECK_JOB: predeploy-check (${{ inputs.flavor }}) proposed fix
+      run: node "${{ steps.target.outputs.scripts }}/propose-fix.mjs" "${{ inputs.flavor }}"
+
+    - name: Get a token for the fix bot
+      id: app
+      if: ${{ !cancelled() && steps.fix.outputs.changed == 'true' }}
+      uses: actions/create-github-app-token@v1
+      with:
+        app-id: ${{ inputs.fix-app-id }}
+        private-key: ${{ inputs.fix-app-private-key }}
+
+    - name: Open the fix pull request
+      if: ${{ !cancelled() && steps.fix.outputs.changed == 'true' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app.outputs.token }}
+        APP_SLUG: ${{ steps.app.outputs.app-slug }}
+        REPO: ${{ github.repository }}
+        HEAD_REF: ${{ github.head_ref }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        FLAVOR: ${{ inputs.flavor }}
+        CHECK_PATH: ${{ steps.target.outputs.path }}
+      run: bash "${{ steps.target.outputs.scripts }}/open-fix-pr.sh"

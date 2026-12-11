@@ -58,6 +58,23 @@ export function check(body, call = signedCall) {
 // Only a link to the public AWS documentation is shown on a pull request.
 const safeUrl = (u) => (typeof u === "string" && /^https:\/\/docs\.aws\.amazon\.com\/[\w\-./#?=&%]*$/.test(u) ? u : null);
 
+// Which control set the service used, in plain words. The service reports it as `controls.policySource`.
+const CONTROL_SET_PHRASES = [
+  [/^securityhub:/i, "the controls this account has enabled in Security Hub"],
+  [/default/i, "the default control set"],
+];
+
+/**
+ * Plain words for the control set the decision used, or null when the answer does not report one. A value this code
+ * does not know gives null, so the comment says "not reported" instead of guessing.
+ */
+export function controlSetPhrase(decision) {
+  const source = decision?.controls?.policySource;
+  if (typeof source !== "string" || !source.trim()) return null;
+  for (const [pattern, phrase] of CONTROL_SET_PHRASES) if (pattern.test(source.trim())) return phrase;
+  return null;
+}
+
 /** What a reader of the pull request needs from a decision: the verdict and one row per problem. */
 export function summarize(decision) {
   const help = new Map((decision.controls?.results ?? []).map((r) => [`${r.controlId}|${r.resource}`, safeUrl(r.remediationUrl)]));
@@ -69,7 +86,13 @@ export function summarize(decision) {
     detail: r.kind === "CONTROL_FAILED" ? String(r.detail ?? "") : "This change creates or raises an exposure on this resource.",
     help: help.get(`${r.controlId}|${r.resource}`) ?? null,
   }));
-  return { blocked: decision.evaluatedAction === "DENY", checkId: String(decision.decisionId ?? "").slice(0, 12), problems };
+  // `denied` is what the controls say (evaluatedAction). `blocked` is what is enforced, so it decides pass or fail of
+  // the job. In audit mode the service denies and still allows, so a denied change passes and `audit` is true. A
+  // service answer without `enforcementAction` is an enforcing one, which keeps enforce mode exactly as it was.
+  const denied = decision.evaluatedAction === "DENY";
+  const enforced = ["ALLOW", "DENY"].includes(decision.enforcementAction) ? decision.enforcementAction : decision.evaluatedAction;
+  const blocked = enforced === "DENY";
+  return { blocked, denied, audit: denied && !blocked, controlSet: controlSetPhrase(decision), checkId: String(decision.decisionId ?? "").slice(0, 12), problems };
 }
 
 const cell = (s) => String(s).replace(/\|/g, "\\|").replace(/\s+/g, " ").trim();
@@ -77,14 +100,25 @@ const cell = (s) => String(s).replace(/\|/g, "\\|").replace(/\s+/g, " ").trim();
 /** The hidden first line that identifies this flavor's comment, so a later run updates it in place. */
 export const marker = (flavor) => `<!-- predeploy-check:${flavor} -->`;
 
-/** The pull request comment for one flavor. `F` is the flavor entry: { key, name, dir, autoFix }. */
-export function resultMarkdown(F, s) {
-  const lines = [marker(F.key), `### Pre-deployment security check (${F.name}) — ${s.blocked ? "❌ BLOCKED" : "✅ PASSED"}`, "",
-    `\`${F.dir}\` was checked before deploy against the security controls enabled for the target account.`, ""];
-  if (s.blocked) {
+/** The sentence that names what was checked and which control set decided. */
+const checkedLine = (target, controlSet) =>
+  controlSet ? `\`${target}\` was checked before deploy against ${controlSet}.`
+    : `\`${target}\` was checked before deploy. The control set is not reported.`;
+
+/**
+ * The pull request comment for one flavor. `F` is the flavor entry: { key, name, defaultPath, autoFix }. `target` is
+ * what was checked, which is the path the caller asked for.
+ */
+export function resultMarkdown(F, s, target = F.defaultPath) {
+  const headline = s.blocked ? "❌ BLOCKED" : s.audit ? "⚠️ WOULD BE BLOCKED (audit mode)" : "✅ PASSED";
+  const lines = [marker(F.key), `### Pre-deployment security check (${F.name}) — ${headline}`, "",
+    checkedLine(target, s.controlSet), ""];
+  if (s.blocked || s.audit) {
     lines.push("| Control | Severity | Resource | Why it failed | How to fix |", "|---|---|---|---|---|");
     for (const p of s.problems) lines.push(`| ${cell(p.control ?? p.kind)} | ${cell(p.severity)} | \`${cell(p.resource)}\` | ${cell(p.detail)} | ${p.help ? `[Guidance](${p.help})` : "-"} |`);
-    lines.push("", "Nothing was deployed. This pull request cannot merge until the check passes.");
+    lines.push("", s.audit
+      ? "This check runs in audit mode, so it does not fail the job. In enforce mode this change **would be blocked**, and this pull request could not merge until the check passed. Nothing was deployed."
+      : "Nothing was deployed. This pull request cannot merge until the check passes.");
     if (!F.autoFix) lines.push("", `An automatic fix is not available for ${F.name} yet. Change the code as the guidance says and push; the check runs again.`);
   } else {
     lines.push("No enabled control is violated by this change.");
