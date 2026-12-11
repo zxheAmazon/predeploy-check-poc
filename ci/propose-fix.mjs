@@ -3,7 +3,9 @@
 //   cloudformation  ask the service for a fix plan, apply it to the template file.
 //   cdk             apply the service's source edits to the TypeScript, synthesize again.
 //   terraform       apply the service's source edits to the .tf files, plan again.
-// In every flavor the patched change is checked again, and only a patched change that PASSES is kept.
+// In every flavor the patched change is checked again, and only a patched change the controls ALLOW is kept. That
+// second check reads the controls' own verdict, not the enforced one, so audit mode never keeps a patch that the
+// controls still deny.
 // Writes the changed files in place, fix-summary.md (the pull request body) and fix-title.txt, and sets the step output
 // `changed=true`. On any doubt it puts everything back, changes nothing, and exits non-zero: no pull request is better
 // than a wrong one.
@@ -37,7 +39,7 @@ if (key === "cloudformation") {
   if (patchedText === original) give("The plan changes nothing in this file.");
   const github = githubContext();
   const recheck = summarize(check({ template: patchedText, ...requestOptions(), ...(github ? { github } : {}) }));
-  if (recheck.blocked) give("The patched template still fails the check. No pull request is opened.");
+  if (recheck.denied) give("The patched template still fails the check. No pull request is opened.");
   fs.writeFileSync(CFN_TEMPLATE, patchedText);
   changedFiles = [CFN_TEMPLATE];
   what = steps.map((s) => oneLine(s.summary || "A property change"));
@@ -66,7 +68,7 @@ if (SOURCE_FLAVOR[key]) {
   try {
     SOURCE_FLAVOR[key].build(root);
     const recheck = summarize(check(buildRequest(key).body));
-    if (recheck.blocked) { restore(); give("The patched source still fails the check. No pull request is opened."); }
+    if (recheck.denied) { restore(); give("The patched source still fails the check. No pull request is opened."); }
     recheckId = recheck.checkId;
   } catch (e) {
     restore();

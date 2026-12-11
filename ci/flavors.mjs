@@ -76,11 +76,14 @@ export function readCdkTemplate(root = ".") {
  * The request fields the caller chooses, read from the environment so every call site sends the same ones.
  *   CHECK_CONTROLS=live (the default) asks the service to read the security controls the target account has enabled
  *   and use them as the policy. `default` leaves the field out, so the service uses its own fixed default set.
+ *   CHECK_MODE=audit asks the service to decide but always allow. `enforce` (the default) leaves the field out.
  */
 export function requestOptions(env = process.env) {
   const controls = (env.CHECK_CONTROLS || "live").trim().toLowerCase();
   if (!["live", "default"].includes(controls)) throw new Error(`unknown controls ${controls}, expected live or default`);
-  return controls === "live" ? { enabledControls: "live" } : {};
+  const mode = (env.CHECK_MODE || "enforce").trim().toLowerCase();
+  if (!["enforce", "audit"].includes(mode)) throw new Error(`unknown mode ${mode}, expected enforce or audit`);
+  return { ...(controls === "live" ? { enabledControls: "live" } : {}), ...(mode === "audit" ? { mode: "AUDIT" } : {}) };
 }
 
 /** Build the request body for one flavor. `file` is what the pull request comment names. */

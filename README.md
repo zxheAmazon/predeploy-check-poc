@@ -17,11 +17,14 @@ It supports three infrastructure-as-code flavors, each with its own folder and i
    in Security Hub and uses them as the policy. The `controls` input can ask for the service's fixed default set
    instead. The result on the pull request and the job summary say which control set decided.
 3. **PASSED**: the check is green.
-4. **BLOCKED**: the check fails, the reason and a guidance link are posted on the pull request (one comment per flavor,
+4. **WOULD BE BLOCKED**: in audit mode (`mode: audit`) a change the controls deny does not fail the job. The comment
+   and the job summary list the failed controls and say the change would be blocked in enforce mode, and the bot still
+   proposes a fix. Use audit mode to warn first and block later.
+5. **BLOCKED**: the check fails, the reason and a guidance link are posted on the pull request (one comment per flavor,
    updated in place on a rerun), and a bot opens a second pull request with a fix into the same branch. The bot applies
    the fix, builds the change again (a synth or a plan), and checks it again. It opens the pull request only when that
    second check passes. When the service has no fix for the code as written, the comment and its guidance link remain.
-5. Merge the fix pull request. The check on the first pull request runs again and passes.
+6. Merge the fix pull request. The check on the first pull request runs again and passes.
 
 ## How it is wired
 
@@ -33,7 +36,8 @@ It supports three infrastructure-as-code flavors, each with its own folder and i
 - **Each check says where it ran.** The workflow sends the repository, the commit, the branch, the pull request number
   and the workflow run with the request. The service stores them with the result, so a console can list the check with
   a link to the pull request.
-- **The check fails closed.** If the check cannot run, the job fails and the pull request cannot merge.
+- **The check fails closed.** If the check cannot run, the job fails and the pull request cannot merge. This holds in
+  audit mode too: audit mode softens a denial, never a check that did not run.
 - **The fix bot is a GitHub App** with two permissions on this repository: contents (write) and pull requests (write).
   It opens pull requests. It does not merge them.
 - **Branch protection** on `main` requires all three checks, and applies to administrators.

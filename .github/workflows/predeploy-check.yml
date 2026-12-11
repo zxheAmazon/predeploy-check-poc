@@ -4,6 +4,8 @@ name: predeploy-check
 #   PASSED  -> the check is green for that flavor.
 #   BLOCKED -> the check fails, the reason is posted on the pull request, and the fix bot opens a pull request with a
 #              verified fix into the same branch.
+# In audit mode a denied change does not fail the job. The comment says the change would be blocked in enforce mode,
+# and the fix bot still proposes a fix. A check that cannot run fails the job in both modes.
 # All three flavors always run, so a pull request that touches only one still reports every required check.
 on:
   pull_request:
@@ -82,10 +84,12 @@ jobs:
           FLAVOR: ${{ matrix.flavor }}
         run: bash ci/post-comment.sh
 
-      # A blocked change from this repository (not a fork, and not a fix branch itself) gets a proposed fix.
+      # A denied change from this repository (not a fork, and not a fix branch itself) gets a proposed fix. The
+      # condition reads `evaluated`, what the controls say, so audit mode also proposes a fix. `evaluated` is unset
+      # when the check could not run, so a job that failed closed proposes nothing.
       - name: Propose a fix
         id: fix
-        if: failure() && steps.check.outputs.verdict == 'BLOCKED' && github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.head_ref, 'predeploy-fix/')
+        if: ${{ !cancelled() && steps.check.outputs.evaluated == 'DENY' && github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.head_ref, 'predeploy-fix/') }}
         env:
           CHECK_API_URL: ${{ secrets.CHECK_API_URL }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -97,14 +101,14 @@ jobs:
 
       - name: Get a token for the fix bot
         id: app
-        if: failure() && steps.fix.outputs.changed == 'true'
+        if: ${{ !cancelled() && steps.fix.outputs.changed == 'true' }}
         uses: actions/create-github-app-token@v1
         with:
           app-id: ${{ vars.FIX_APP_ID }}
           private-key: ${{ secrets.FIX_APP_PRIVATE_KEY }}
 
       - name: Open the fix pull request
-        if: failure() && steps.fix.outputs.changed == 'true'
+        if: ${{ !cancelled() && steps.fix.outputs.changed == 'true' }}
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           APP_SLUG: ${{ steps.app.outputs.app-slug }}

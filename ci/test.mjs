@@ -227,6 +227,51 @@ test("resultMarkdown: the comment says which control set decided, and says 'not 
   assert.doesNotMatch(resultMarkdown(F, s(null)), /enabled for the target account/, "the old claim is gone");
 });
 
+test("requestOptions: audit sends mode AUDIT; enforce is the default and sends no mode; an unknown mode is refused", () => {
+  assert.equal("mode" in requestOptions({}), false, "enforce is the default");
+  assert.equal("mode" in requestOptions({ CHECK_MODE: "enforce" }), false);
+  assert.equal(requestOptions({ CHECK_MODE: "audit" }).mode, "AUDIT");
+  assert.equal(requestOptions({ CHECK_MODE: " AUDIT " }).mode, "AUDIT");
+  assert.deepEqual(requestOptions({ CHECK_MODE: "audit", CHECK_CONTROLS: "default" }), { mode: "AUDIT" });
+  assert.throws(() => requestOptions({ CHECK_MODE: "warn" }), /unknown mode warn/);
+});
+
+test("summarize: enforce mode is unchanged; audit mode denies and still passes the job", () => {
+  const deny = { evaluatedAction: "DENY", decisionId: "x", reasons: [{ kind: "CONTROL_FAILED", controlId: "S3.8", severity: "HIGH", resource: "B", detail: "d" }] };
+  // Enforce: the service enforces its own verdict, or reports no enforcement at all. Both fail the job.
+  for (const d of [deny, { ...deny, enforcementAction: "DENY", enforcementMode: "ENFORCE" }]) {
+    const s = summarize(d);
+    assert.deepEqual([s.blocked, s.denied, s.audit], [true, true, false]);
+  }
+  // Audit: the controls deny, the service allows. The job passes and the problems are still listed.
+  const audit = summarize({ ...deny, enforcementAction: "ALLOW", enforcementMode: "AUDIT" });
+  assert.deepEqual([audit.blocked, audit.denied, audit.audit], [false, true, true]);
+  assert.equal(audit.problems.length, 1, "the failed controls are still listed");
+  // An allowed change is never an audit case, in either mode.
+  for (const enforcementAction of ["ALLOW", undefined]) {
+    const s = summarize({ evaluatedAction: "ALLOW", decisionId: "x", reasons: [], enforcementAction });
+    assert.deepEqual([s.blocked, s.denied, s.audit], [false, false, false]);
+  }
+});
+
+test("resultMarkdown: audit mode says the change would be blocked and lists the controls; enforce still says cannot merge", () => {
+  const F = FLAVORS.terraform;
+  const problems = [{ kind: "CONTROL_FAILED", control: "S3.8", severity: "HIGH", resource: "B", detail: "d", help: null }];
+  const audit = resultMarkdown(F, { blocked: false, denied: true, audit: true, controlSet: null, checkId: "abc", problems });
+  assert.match(audit, /WOULD BE BLOCKED \(audit mode\)/);
+  assert.match(audit, /would be blocked/);
+  assert.match(audit, /does not fail the job/);
+  assert.match(audit, /\| S3\.8 \| HIGH \| `B` \|/, "the failed controls are listed as in enforce mode");
+  assert.doesNotMatch(audit, /❌/);
+  const enforce = resultMarkdown(F, { blocked: true, denied: true, audit: false, controlSet: null, checkId: "abc", problems });
+  assert.match(enforce, /❌ BLOCKED/);
+  assert.match(enforce, /cannot merge/);
+  assert.doesNotMatch(enforce, /audit mode/);
+  const pass = resultMarkdown(F, { blocked: false, denied: false, audit: false, controlSet: null, checkId: "abc", problems: [] });
+  assert.match(pass, /✅ PASSED/);
+  assert.doesNotMatch(pass, /would be blocked/);
+});
+
 test("summarize: carries the control set the decision reports", () => {
   const base = { evaluatedAction: "ALLOW", decisionId: "x", reasons: [] };
   assert.equal(summarize({ ...base, controls: { policySource: "securityhub:BatchGetSecurityControls" } }).controlSet,

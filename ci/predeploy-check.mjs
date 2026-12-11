@@ -2,9 +2,11 @@
 // Pre-deployment security check for one infrastructure flavor (cloudformation, cdk or terraform).
 // Sends the change to the check service, writes the result for the pull request (check-result.md) and the decision
 // (decision.json, used by the fix step), and exits:
-//   0  PASSED
-//   1  BLOCKED (a security control is violated)
-//   2  the check could not run. This also fails the job: an unchecked change must not merge (fail closed).
+//   0  PASSED, or a change the controls deny while the mode is audit (the comment says it would be blocked in enforce)
+//   1  BLOCKED (a security control is violated and the mode enforces)
+//   2  the check could not run. This also fails the job in both modes: an unchecked change must not merge (fail closed).
+// Two step outputs: `verdict` (BLOCKED, PASSED or NOT_CHECKED) is what is enforced, and `evaluated` (DENY or ALLOW) is
+// what the controls say. The fix steps run on `evaluated`, so a denied change also gets a proposed fix in audit mode.
 import fs from "node:fs";
 import { check, summarize, resultMarkdown, marker, setOutput } from "./lib.mjs";
 import { FLAVORS, buildRequest } from "./flavors.mjs";
@@ -32,6 +34,9 @@ fs.writeFileSync("check-result.md", body);
 fs.writeFileSync("decision.json", JSON.stringify(decision));
 if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, body);
 console.log(body);
-for (const p of summary.problems) console.log(`::error title=${p.control ?? p.kind} on ${p.resource}::${p.detail}`);
+// Audit mode reports a denial as a warning, so a run that does not fail the job carries no error annotation.
+const level = summary.blocked ? "error" : "warning";
+for (const p of summary.problems) console.log(`::${level} title=${p.control ?? p.kind} on ${p.resource}::${p.detail}`);
 setOutput("verdict", summary.blocked ? "BLOCKED" : "PASSED");
+setOutput("evaluated", summary.denied ? "DENY" : "ALLOW");
 process.exit(summary.blocked ? 1 : 0);

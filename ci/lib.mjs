@@ -86,7 +86,13 @@ export function summarize(decision) {
     detail: r.kind === "CONTROL_FAILED" ? String(r.detail ?? "") : "This change creates or raises an exposure on this resource.",
     help: help.get(`${r.controlId}|${r.resource}`) ?? null,
   }));
-  return { blocked: decision.evaluatedAction === "DENY", controlSet: controlSetPhrase(decision), checkId: String(decision.decisionId ?? "").slice(0, 12), problems };
+  // `denied` is what the controls say (evaluatedAction). `blocked` is what is enforced, so it decides pass or fail of
+  // the job. In audit mode the service denies and still allows, so a denied change passes and `audit` is true. A
+  // service answer without `enforcementAction` is an enforcing one, which keeps enforce mode exactly as it was.
+  const denied = decision.evaluatedAction === "DENY";
+  const enforced = ["ALLOW", "DENY"].includes(decision.enforcementAction) ? decision.enforcementAction : decision.evaluatedAction;
+  const blocked = enforced === "DENY";
+  return { blocked, denied, audit: denied && !blocked, controlSet: controlSetPhrase(decision), checkId: String(decision.decisionId ?? "").slice(0, 12), problems };
 }
 
 const cell = (s) => String(s).replace(/\|/g, "\\|").replace(/\s+/g, " ").trim();
@@ -101,12 +107,15 @@ const checkedLine = (target, controlSet) =>
 
 /** The pull request comment for one flavor. `F` is the flavor entry: { key, name, dir, autoFix }. */
 export function resultMarkdown(F, s) {
-  const lines = [marker(F.key), `### Pre-deployment security check (${F.name}) — ${s.blocked ? "❌ BLOCKED" : "✅ PASSED"}`, "",
+  const headline = s.blocked ? "❌ BLOCKED" : s.audit ? "⚠️ WOULD BE BLOCKED (audit mode)" : "✅ PASSED";
+  const lines = [marker(F.key), `### Pre-deployment security check (${F.name}) — ${headline}`, "",
     checkedLine(F.dir, s.controlSet), ""];
-  if (s.blocked) {
+  if (s.blocked || s.audit) {
     lines.push("| Control | Severity | Resource | Why it failed | How to fix |", "|---|---|---|---|---|");
     for (const p of s.problems) lines.push(`| ${cell(p.control ?? p.kind)} | ${cell(p.severity)} | \`${cell(p.resource)}\` | ${cell(p.detail)} | ${p.help ? `[Guidance](${p.help})` : "-"} |`);
-    lines.push("", "Nothing was deployed. This pull request cannot merge until the check passes.");
+    lines.push("", s.audit
+      ? "This check runs in audit mode, so it does not fail the job. In enforce mode this change **would be blocked**, and this pull request could not merge until the check passed. Nothing was deployed."
+      : "Nothing was deployed. This pull request cannot merge until the check passes.");
     if (!F.autoFix) lines.push("", `An automatic fix is not available for ${F.name} yet. Change the code as the guidance says and push; the check runs again.`);
   } else {
     lines.push("No enabled control is violated by this change.");
