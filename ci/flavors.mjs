@@ -2,6 +2,7 @@
 //   cloudformation  a template file                      -> { template }
 //   cdk             the synthesized template + the source -> { template, source }   (the source lets the service suggest an edit)
 //   terraform       the JSON of a terraform plan + the source -> { plan, source }
+// Every request also carries the fields `requestOptions` builds and, in a workflow run, `github`.
 // `autoFix` says whether the service can propose a fix for the flavor today. A fix is kept only when the patched change
 // passes the check again.
 import fs from "node:fs";
@@ -71,19 +72,30 @@ export function readCdkTemplate(root = ".") {
   return { file: path.join(CDK_OUT, files[0]), text: fs.readFileSync(path.join(out, files[0]), "utf8") };
 }
 
+/**
+ * The request fields the caller chooses, read from the environment so every call site sends the same ones.
+ *   CHECK_CONTROLS=live (the default) asks the service to read the security controls the target account has enabled
+ *   and use them as the policy. `default` leaves the field out, so the service uses its own fixed default set.
+ */
+export function requestOptions(env = process.env) {
+  const controls = (env.CHECK_CONTROLS || "live").trim().toLowerCase();
+  if (!["live", "default"].includes(controls)) throw new Error(`unknown controls ${controls}, expected live or default`);
+  return controls === "live" ? { enabledControls: "live" } : {};
+}
+
 /** Build the request body for one flavor. `file` is what the pull request comment names. */
 export function buildRequest(flavor, root = ".", env = process.env) {
   const github = githubContext(env);
-  const withGithub = (body) => (github ? { ...body, github } : body);
+  const common = { ...requestOptions(env), ...(github ? { github } : {}) };
   if (flavor === "cloudformation") {
-    return { file: CFN_TEMPLATE, body: withGithub({ template: fs.readFileSync(path.join(root, CFN_TEMPLATE), "utf8") }) };
+    return { file: CFN_TEMPLATE, body: { template: fs.readFileSync(path.join(root, CFN_TEMPLATE), "utf8"), ...common } };
   }
   if (flavor === "cdk") {
     const t = readCdkTemplate(root);
-    return { file: FLAVORS.cdk.dir, body: withGithub({ template: t.text, source: readCdkSource(root) }) };
+    return { file: FLAVORS.cdk.dir, body: { template: t.text, source: readCdkSource(root), ...common } };
   }
   if (flavor === "terraform") {
-    return { file: FLAVORS.terraform.dir, body: withGithub({ plan: JSON.parse(fs.readFileSync(path.join(root, TF_PLAN), "utf8")), source: readTfSource(root) }) };
+    return { file: FLAVORS.terraform.dir, body: { plan: JSON.parse(fs.readFileSync(path.join(root, TF_PLAN), "utf8")), source: readTfSource(root), ...common } };
   }
   throw new Error(`unknown flavor ${String(flavor)}`);
 }

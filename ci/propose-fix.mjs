@@ -11,7 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fixPlan, applyOps, applyEdits, check, summarize, setOutput } from "./lib.mjs";
-import { FLAVORS, CFN_TEMPLATE, buildRequest, githubContext } from "./flavors.mjs";
+import { FLAVORS, CFN_TEMPLATE, buildRequest, githubContext, requestOptions } from "./flavors.mjs";
 
 const key = process.argv[2];
 const F = FLAVORS[key];
@@ -36,7 +36,7 @@ if (key === "cloudformation") {
   const patchedText = JSON.stringify(applyOps(JSON.parse(original), steps.flatMap((s) => s.ops ?? [])), null, 2) + "\n";
   if (patchedText === original) give("The plan changes nothing in this file.");
   const github = githubContext();
-  const recheck = summarize(check({ template: patchedText, ...(github ? { github } : {}) }));
+  const recheck = summarize(check({ template: patchedText, ...requestOptions(), ...(github ? { github } : {}) }));
   if (recheck.blocked) give("The patched template still fails the check. No pull request is opened.");
   fs.writeFileSync(CFN_TEMPLATE, patchedText);
   changedFiles = [CFN_TEMPLATE];

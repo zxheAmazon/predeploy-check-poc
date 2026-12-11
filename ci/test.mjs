@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { summarize, resultMarkdown, applyOps, applyEdits, check, marker, fixPlan } from "./lib.mjs";
-import { FLAVORS, buildRequest, githubContext, readTfSource } from "./flavors.mjs";
+import { summarize, resultMarkdown, applyOps, applyEdits, check, marker, fixPlan, controlSetPhrase } from "./lib.mjs";
+import { FLAVORS, buildRequest, githubContext, readTfSource, requestOptions } from "./flavors.mjs";
 
 const TEMPLATE = { Resources: { Bucket: { Type: "AWS::S3::Bucket", Properties: {
   PublicAccessBlockConfiguration: { BlockPublicAcls: false, BlockPublicPolicy: false, IgnorePublicAcls: false, RestrictPublicBuckets: false } } } } };
@@ -158,14 +158,15 @@ test("buildRequest: CloudFormation sends the template, CDK the synth plus the so
   w("infra/terraform/main.tf", "# main"); w("infra/terraform/buckets.tf", "# buckets");
   w("infra/terraform/ci_local_override.tf", 'provider "aws" { secret_key = "placeholder" }'); w("infra/terraform/override.tf", "# o");
   w("infra/terraform/terraform.tfvars", "x = 1"); w("infra/terraform/terraform.tfstate", "{}"); w("infra/terraform/.terraform/modules/m/main.tf", "# m");
-  const none = {};
-  assert.deepEqual(Object.keys(buildRequest("cloudformation", root, none).body), ["template"]);
-  const cdk = buildRequest("cdk", root, none).body;
+  // `controls: default` leaves the optional fields out, so each assertion below is the flavor's own payload.
+  const plain = { CHECK_CONTROLS: "default" };
+  assert.deepEqual(Object.keys(buildRequest("cloudformation", root, plain).body), ["template"]);
+  const cdk = buildRequest("cdk", root, plain).body;
   assert.deepEqual(Object.keys(cdk).sort(), ["source", "template"]);
   assert.deepEqual(Object.keys(cdk.source).sort(), ["bin/app.ts", "lib/stack.ts"], "only lib and bin .ts files, not .d.ts or node_modules");
-  assert.deepEqual(buildRequest("terraform", root, none).body, { plan: { format_version: "1.2" }, source: { "buckets.tf": "# buckets", "main.tf": "# main" } });
+  assert.deepEqual(buildRequest("terraform", root, plain).body, { plan: { format_version: "1.2" }, source: { "buckets.tf": "# buckets", "main.tf": "# main" } });
   assert.deepEqual(Object.keys(readTfSource(root)), ["buckets.tf", "main.tf"], "no override file, no tfvars, no state, nothing under .terraform");
-  assert.throws(() => buildRequest("pulumi", root, none), /unknown flavor/);
+  assert.throws(() => buildRequest("pulumi", root, plain), /unknown flavor/);
   // In a workflow run every flavor also says where the check ran.
   const env = { GITHUB_REPOSITORY: "octo-org/infra", CHECK_COMMIT: SHA, CHECK_PR: "7" };
   for (const f of Object.keys(FLAVORS)) assert.deepEqual(buildRequest(f, root, env).body.github, { repository: "octo-org/infra", commit: SHA, pullRequest: 7 }, f);
@@ -184,6 +185,53 @@ test("githubContext: the repository and the commit are needed; a part that is no
   const odd = githubContext({ ...env, CHECK_REF: "feat#1 x", CHECK_PR: "12; rm", GITHUB_RUN_ID: "1/../2", CHECK_JOB: "<b>" });
   assert.deepEqual(odd, { repository: "octo-org/infra", commit: SHA }, "an odd branch name does not fail the check; it is not sent");
   assert.equal(githubContext({ ...env, CHECK_REF: "a/../b" }).ref, undefined);
+});
+
+test("requestOptions: live is the default and asks for the account's enabled controls; default asks for nothing; an unknown value is refused", () => {
+  assert.deepEqual(requestOptions({}), { enabledControls: "live" }, "the default");
+  assert.deepEqual(requestOptions({ CHECK_CONTROLS: "" }), { enabledControls: "live" }, "an empty input is the default");
+  assert.deepEqual(requestOptions({ CHECK_CONTROLS: " LIVE " }), { enabledControls: "live" });
+  assert.deepEqual(requestOptions({ CHECK_CONTROLS: "default" }), {});
+  assert.throws(() => requestOptions({ CHECK_CONTROLS: "all" }), /unknown controls all/);
+});
+
+test("buildRequest: every flavor asks for the account's enabled controls by default, and drops the field for controls=default", () => {
+  const root = tmp();
+  const w = (p, t) => { fs.mkdirSync(path.dirname(path.join(root, p)), { recursive: true }); fs.writeFileSync(path.join(root, p), t); };
+  w("infra/cloudformation/bucket.json", '{"Resources":{}}');
+  w("infra/cdk/cdk.out/Stack.template.json", '{"Resources":{}}');
+  w("infra/terraform/plan.json", '{"format_version":"1.2"}');
+  w("infra/terraform/main.tf", "# main");
+  for (const f of Object.keys(FLAVORS)) {
+    assert.equal(buildRequest(f, root, {}).body.enabledControls, "live", f);
+    assert.equal("enabledControls" in buildRequest(f, root, { CHECK_CONTROLS: "default" }).body, false, f);
+  }
+});
+
+test("controlSetPhrase: names the account's controls or the default set; an answer without the field reports nothing", () => {
+  const d = (policySource) => ({ controls: { policySource } });
+  assert.equal(controlSetPhrase(d("securityhub:BatchGetSecurityControls")), "the controls this account has enabled in Security Hub");
+  assert.equal(controlSetPhrase(d("poc default controls")), "the default control set");
+  for (const missing of [{}, { controls: {} }, d(""), d("  "), d(null), d(7), d("something else")]) {
+    assert.equal(controlSetPhrase(missing), null, JSON.stringify(missing));
+  }
+});
+
+test("resultMarkdown: the comment says which control set decided, and says 'not reported' when the answer has none", () => {
+  const F = FLAVORS.terraform;
+  const s = (controlSet) => ({ blocked: false, controlSet, checkId: "abc", problems: [] });
+  assert.match(resultMarkdown(F, s("the controls this account has enabled in Security Hub")),
+    /`infra\/terraform` was checked before deploy against the controls this account has enabled in Security Hub\./);
+  assert.match(resultMarkdown(F, s("the default control set")), /was checked before deploy against the default control set\./);
+  assert.match(resultMarkdown(F, s(null)), /was checked before deploy\. The control set is not reported\./);
+  assert.doesNotMatch(resultMarkdown(F, s(null)), /enabled for the target account/, "the old claim is gone");
+});
+
+test("summarize: carries the control set the decision reports", () => {
+  const base = { evaluatedAction: "ALLOW", decisionId: "x", reasons: [] };
+  assert.equal(summarize({ ...base, controls: { policySource: "securityhub:BatchGetSecurityControls" } }).controlSet,
+    "the controls this account has enabled in Security Hub");
+  assert.equal(summarize(base).controlSet, null);
 });
 
 test("buildRequest: CDK fails closed when there is not exactly one synthesized template", () => {

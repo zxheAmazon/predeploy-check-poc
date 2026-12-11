@@ -13,7 +13,9 @@ It supports three infrastructure-as-code flavors, each with its own folder and i
 
 1. The `predeploy-check` workflow runs one job per flavor. All three always run, so a pull request that touches only
    one flavor still reports every required check.
-2. Each job sends its change to a check service, which evaluates the security controls enabled for the target account.
+2. Each job sends its change to a check service. The service reads the security controls the target account has enabled
+   in Security Hub and uses them as the policy. The `controls` input can ask for the service's fixed default set
+   instead. The result on the pull request and the job summary say which control set decided.
 3. **PASSED**: the check is green.
 4. **BLOCKED**: the check fails, the reason and a guidance link are posted on the pull request (one comment per flavor,
    updated in place on a rerun), and a bot opens a second pull request with a fix into the same branch. The bot applies
