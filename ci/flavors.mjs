@@ -3,26 +3,42 @@
 //   cdk             the synthesized template + the source -> { template, source }   (the source lets the service suggest an edit)
 //   terraform       the JSON of a terraform plan + the source -> { plan, source }
 // Every request also carries the fields `requestOptions` builds and, in a workflow run, `github`.
-// `autoFix` says whether the service can propose a fix for the flavor today. A fix is kept only when the patched change
-// passes the check again.
+// What the check reads comes from the caller's `path` input, so another repository uses its own layout. `defaultPath`
+// is what it reads when the caller names no path: the template file for CloudFormation, the directory for CDK and
+// Terraform. `autoFix` says whether the service can propose a fix for the flavor today. A fix is kept only when the
+// patched change passes the check again.
 import fs from "node:fs";
 import path from "node:path";
 
 export const FLAVORS = {
-  cloudformation: { key: "cloudformation", name: "CloudFormation", dir: "infra/cloudformation", autoFix: true },
-  terraform: { key: "terraform", name: "Terraform", dir: "infra/terraform", autoFix: true },
-  cdk: { key: "cdk", name: "CDK", dir: "infra/cdk", autoFix: true },
+  cloudformation: { key: "cloudformation", name: "CloudFormation", defaultPath: "infra/cloudformation/bucket.json", autoFix: true },
+  terraform: { key: "terraform", name: "Terraform", defaultPath: "infra/terraform", autoFix: true },
+  cdk: { key: "cdk", name: "CDK", defaultPath: "infra/cdk", autoFix: true },
 };
 
-export const CFN_TEMPLATE = "infra/cloudformation/bucket.json";
-export const TF_PLAN = "infra/terraform/plan.json";
-export const CDK_OUT = "infra/cdk/cdk.out";
+/**
+ * What the check reads for one flavor, relative to the repository root. An empty value gives the flavor's default, so
+ * this repository works with no path set. A path that is absolute, or that walks up out of the repository, is refused:
+ * the check must read what the pull request contains and nothing else.
+ */
+export function resolveTargetPath(flavor, raw) {
+  const F = FLAVORS[flavor];
+  if (!F) throw new Error(`unknown flavor ${String(flavor)}`);
+  const value = String(raw ?? "").trim();
+  if (!value) return F.defaultPath;
+  if (path.isAbsolute(value) || /^[A-Za-z]:[\\/]/.test(value)) throw new Error("the path must be relative to the repository root, not absolute");
+  if (value.split(/[\\/]/).includes("..")) throw new Error("the path must not contain ..");
+  return value.replace(/[\\/]+$/, "");
+}
+
+const cdkOut = (target) => path.join(target, "cdk.out");
+const tfPlan = (target) => path.join(target, "plan.json");
 
 const SOURCE_DIRS = ["lib", "bin"];
 
-/** The .ts files under infra/cdk/lib and infra/cdk/bin, as { "lib/x.ts": text }, paths relative to infra/cdk. */
-export function readCdkSource(root = ".") {
-  const base = path.join(root, FLAVORS.cdk.dir);
+/** The .ts files under <target>/lib and <target>/bin, as { "lib/x.ts": text }, paths relative to <target>. */
+export function readCdkSource(root = ".", target = FLAVORS.cdk.defaultPath) {
+  const base = path.join(root, target);
   const out = {};
   for (const d of SOURCE_DIRS) {
     const dir = path.join(base, d);
@@ -35,11 +51,11 @@ export function readCdkSource(root = ".") {
 }
 
 /**
- * The .tf files in infra/terraform, as { "main.tf": text }, paths relative to infra/terraform. An override file
- * (*_override.tf, override.tf) is left out: the plan step writes one with placeholder credentials.
+ * The .tf files in <target>, as { "main.tf": text }, paths relative to <target>. An override file (*_override.tf,
+ * override.tf) is left out: the plan step writes one with placeholder credentials.
  */
-export function readTfSource(root = ".") {
-  const dir = path.join(root, FLAVORS.terraform.dir);
+export function readTfSource(root = ".", target = FLAVORS.terraform.defaultPath) {
+  const dir = path.join(root, target);
   const out = {};
   for (const f of fs.readdirSync(dir).sort()) {
     if (/^[\w.-]+\.tf$/.test(f) && !/(^|_)override\.tf$/.test(f)) out[f] = fs.readFileSync(path.join(dir, f), "utf8");
@@ -65,11 +81,12 @@ export function githubContext(env = process.env) {
 }
 
 /** The synthesized stack template. Exactly one is expected; anything else is an error so the check fails closed. */
-export function readCdkTemplate(root = ".") {
-  const out = path.join(root, CDK_OUT);
+export function readCdkTemplate(root = ".", target = FLAVORS.cdk.defaultPath) {
+  const rel = cdkOut(target);
+  const out = path.join(root, rel);
   const files = fs.existsSync(out) ? fs.readdirSync(out).filter((f) => f.endsWith(".template.json")) : [];
-  if (files.length !== 1) throw new Error(`expected one synthesized template in ${CDK_OUT}, found ${files.length}`);
-  return { file: path.join(CDK_OUT, files[0]), text: fs.readFileSync(path.join(out, files[0]), "utf8") };
+  if (files.length !== 1) throw new Error(`expected one synthesized template in ${rel}, found ${files.length}`);
+  return { file: path.join(rel, files[0]), text: fs.readFileSync(path.join(out, files[0]), "utf8") };
 }
 
 /**
@@ -86,19 +103,23 @@ export function requestOptions(env = process.env) {
   return { ...(controls === "live" ? { enabledControls: "live" } : {}), ...(mode === "audit" ? { mode: "AUDIT" } : {}) };
 }
 
-/** Build the request body for one flavor. `file` is what the pull request comment names. */
+/**
+ * Build the request body for one flavor. `file` is what the pull request comment names, which is the path the caller
+ * asked for. CHECK_PATH names it; empty gives the flavor's default.
+ */
 export function buildRequest(flavor, root = ".", env = process.env) {
+  const target = resolveTargetPath(flavor, env.CHECK_PATH);
   const github = githubContext(env);
   const common = { ...requestOptions(env), ...(github ? { github } : {}) };
   if (flavor === "cloudformation") {
-    return { file: CFN_TEMPLATE, body: { template: fs.readFileSync(path.join(root, CFN_TEMPLATE), "utf8"), ...common } };
+    return { file: target, body: { template: fs.readFileSync(path.join(root, target), "utf8"), ...common } };
   }
   if (flavor === "cdk") {
-    const t = readCdkTemplate(root);
-    return { file: FLAVORS.cdk.dir, body: { template: t.text, source: readCdkSource(root), ...common } };
+    const t = readCdkTemplate(root, target);
+    return { file: target, body: { template: t.text, source: readCdkSource(root, target), ...common } };
   }
   if (flavor === "terraform") {
-    return { file: FLAVORS.terraform.dir, body: { plan: JSON.parse(fs.readFileSync(path.join(root, TF_PLAN), "utf8")), source: readTfSource(root), ...common } };
+    return { file: target, body: { plan: JSON.parse(fs.readFileSync(path.join(root, tfPlan(target)), "utf8")), source: readTfSource(root, target), ...common } };
   }
   throw new Error(`unknown flavor ${String(flavor)}`);
 }

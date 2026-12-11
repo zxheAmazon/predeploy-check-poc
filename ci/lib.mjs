@@ -105,11 +105,14 @@ const checkedLine = (target, controlSet) =>
   controlSet ? `\`${target}\` was checked before deploy against ${controlSet}.`
     : `\`${target}\` was checked before deploy. The control set is not reported.`;
 
-/** The pull request comment for one flavor. `F` is the flavor entry: { key, name, dir, autoFix }. */
-export function resultMarkdown(F, s) {
+/**
+ * The pull request comment for one flavor. `F` is the flavor entry: { key, name, defaultPath, autoFix }. `target` is
+ * what was checked, which is the path the caller asked for.
+ */
+export function resultMarkdown(F, s, target = F.defaultPath) {
   const headline = s.blocked ? "❌ BLOCKED" : s.audit ? "⚠️ WOULD BE BLOCKED (audit mode)" : "✅ PASSED";
   const lines = [marker(F.key), `### Pre-deployment security check (${F.name}) — ${headline}`, "",
-    checkedLine(F.dir, s.controlSet), ""];
+    checkedLine(target, s.controlSet), ""];
   if (s.blocked || s.audit) {
     lines.push("| Control | Severity | Resource | Why it failed | How to fix |", "|---|---|---|---|---|");
     for (const p of s.problems) lines.push(`| ${cell(p.control ?? p.kind)} | ${cell(p.severity)} | \`${cell(p.resource)}\` | ${cell(p.detail)} | ${p.help ? `[Guidance](${p.help})` : "-"} |`);

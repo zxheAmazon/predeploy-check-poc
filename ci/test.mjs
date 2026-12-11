@@ -4,8 +4,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
 import { summarize, resultMarkdown, applyOps, applyEdits, check, marker, fixPlan, controlSetPhrase } from "./lib.mjs";
-import { FLAVORS, buildRequest, githubContext, readTfSource, requestOptions } from "./flavors.mjs";
+import { FLAVORS, buildRequest, githubContext, readTfSource, requestOptions, resolveTargetPath } from "./flavors.mjs";
 
 const TEMPLATE = { Resources: { Bucket: { Type: "AWS::S3::Bucket", Properties: {
   PublicAccessBlockConfiguration: { BlockPublicAcls: false, BlockPublicPolicy: false, IgnorePublicAcls: false, RestrictPublicBuckets: false } } } } };
@@ -185,6 +187,87 @@ test("githubContext: the repository and the commit are needed; a part that is no
   const odd = githubContext({ ...env, CHECK_REF: "feat#1 x", CHECK_PR: "12; rm", GITHUB_RUN_ID: "1/../2", CHECK_JOB: "<b>" });
   assert.deepEqual(odd, { repository: "octo-org/infra", commit: SHA }, "an odd branch name does not fail the check; it is not sent");
   assert.equal(githubContext({ ...env, CHECK_REF: "a/../b" }).ref, undefined);
+});
+
+test("resolveTargetPath: an empty path gives this repository's layout; a custom path is kept; an unknown flavor is refused", () => {
+  assert.equal(resolveTargetPath("cloudformation", ""), "infra/cloudformation/bucket.json");
+  assert.equal(resolveTargetPath("cdk", undefined), "infra/cdk");
+  assert.equal(resolveTargetPath("terraform", null), "infra/terraform");
+  assert.equal(resolveTargetPath("terraform", "  "), "infra/terraform", "whitespace is empty");
+  assert.equal(resolveTargetPath("terraform", "stacks/network"), "stacks/network");
+  assert.equal(resolveTargetPath("terraform", "stacks/network/"), "stacks/network", "a trailing slash is dropped");
+  assert.equal(resolveTargetPath("cloudformation", "templates/db.yaml"), "templates/db.yaml");
+  assert.equal(resolveTargetPath("terraform", "a..b"), "a..b", "two dots inside a name are not a walk up");
+  assert.throws(() => resolveTargetPath("pulumi", "x"), /unknown flavor/);
+});
+
+test("resolveTargetPath: refuses an absolute path and a path that walks out of the repository", () => {
+  for (const bad of ["/etc", "/etc/passwd", "C:\\windows", "..", "../secrets", "a/../../b", "infra/..", "./../x"]) {
+    assert.throws(() => resolveTargetPath("terraform", bad), /must be relative|must not contain/, bad);
+  }
+});
+
+test("buildRequest: a custom path decides what each flavor reads and what the comment names", () => {
+  const root = tmp();
+  const w = (p, t) => { fs.mkdirSync(path.dirname(path.join(root, p)), { recursive: true }); fs.writeFileSync(path.join(root, p), t); };
+  w("templates/db.json", '{"Resources":{"Db":{}}}');
+  w("stacks/net/cdk.out/Net.template.json", '{"Resources":{"Vpc":{}}}');
+  w("stacks/net/lib/net.ts", "export const a = 1;");
+  w("stacks/net/bin/app.ts", "export const b = 2;");
+  w("live/plan.json", '{"format_version":"1.3"}');
+  w("live/main.tf", "# live");
+  w("live/ci_local_override.tf", "# override");
+  // The default layout is untouched and unused, so a wrong read would be visible.
+  w("infra/cloudformation/bucket.json", '{"Resources":{"WRONG":{}}}');
+
+  const cfn = buildRequest("cloudformation", root, { CHECK_PATH: "templates/db.json", CHECK_CONTROLS: "default" });
+  assert.equal(cfn.file, "templates/db.json");
+  assert.deepEqual(JSON.parse(cfn.body.template), { Resources: { Db: {} } });
+
+  const cdk = buildRequest("cdk", root, { CHECK_PATH: "stacks/net", CHECK_CONTROLS: "default" });
+  assert.equal(cdk.file, "stacks/net");
+  assert.deepEqual(JSON.parse(cdk.body.template), { Resources: { Vpc: {} } });
+  assert.deepEqual(Object.keys(cdk.body.source).sort(), ["bin/app.ts", "lib/net.ts"]);
+
+  const tf = buildRequest("terraform", root, { CHECK_PATH: "live", CHECK_CONTROLS: "default" });
+  assert.equal(tf.file, "live");
+  assert.deepEqual(tf.body, { plan: { format_version: "1.3" }, source: { "main.tf": "# live" } }, "no override file");
+
+  // The options and the path are independent.
+  const both = buildRequest("terraform", root, { CHECK_PATH: "live", CHECK_MODE: "audit" });
+  assert.equal(both.body.enabledControls, "live");
+  assert.equal(both.body.mode, "AUDIT");
+});
+
+test("buildRequest: a refused path stops the request, so nothing unchecked is sent", () => {
+  const root = tmp();
+  for (const bad of ["/etc/passwd", "../outside", "a/../../b"]) {
+    for (const f of Object.keys(FLAVORS)) {
+      assert.throws(() => buildRequest(f, root, { CHECK_PATH: bad }), /must be relative|must not contain/, `${f} ${bad}`);
+    }
+  }
+});
+
+test("predeploy-check: a refused path fails the job closed in both modes and says why", () => {
+  const script = path.join(path.dirname(fileURLToPath(import.meta.url)), "predeploy-check.mjs");
+  for (const CHECK_MODE of ["enforce", "audit"]) {
+    for (const CHECK_PATH of ["../outside", "/etc/passwd"]) {
+      const dir = tmp();
+      const r = spawnSync(process.execPath, [script, "terraform"], { cwd: dir, encoding: "utf8",
+        env: { ...process.env, CHECK_PATH, CHECK_MODE, GITHUB_OUTPUT: "", GITHUB_STEP_SUMMARY: "" } });
+      assert.equal(r.status, 2, `${CHECK_MODE} ${CHECK_PATH}: the job must fail closed`);
+      assert.match(r.stdout, /NOT CHECKED/);
+      assert.match(r.stdout, /must not contain \.\.|must be relative/);
+      assert.match(fs.readFileSync(path.join(dir, "check-result.md"), "utf8"), /NOT CHECKED/, "the pull request is told");
+    }
+  }
+});
+
+test("resultMarkdown: names the path that was checked, and this repository's default when none is given", () => {
+  const s = { blocked: false, controlSet: null, checkId: "abc", problems: [] };
+  assert.match(resultMarkdown(FLAVORS.terraform, s, "live/network"), /`live\/network` was checked before deploy/);
+  assert.match(resultMarkdown(FLAVORS.terraform, s), /`infra\/terraform` was checked before deploy/);
+  assert.match(resultMarkdown(FLAVORS.cloudformation, s), /`infra\/cloudformation\/bucket\.json` was checked before deploy/);
 });
 
 test("requestOptions: live is the default and asks for the account's enabled controls; default asks for nothing; an unknown value is refused", () => {

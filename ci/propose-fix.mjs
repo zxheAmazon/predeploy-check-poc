@@ -11,14 +11,20 @@
 // than a wrong one.
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { fixPlan, applyOps, applyEdits, check, summarize, setOutput } from "./lib.mjs";
-import { FLAVORS, CFN_TEMPLATE, buildRequest, githubContext, requestOptions } from "./flavors.mjs";
+import { FLAVORS, buildRequest, githubContext, requestOptions, resolveTargetPath } from "./flavors.mjs";
+
+// The scripts call each other by their own location, so they are found when the action runs from another repository.
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 const key = process.argv[2];
 const F = FLAVORS[key];
-if (!F) { console.error("usage: node ci/propose-fix.mjs <cloudformation|cdk|terraform>"); process.exit(2); }
+if (!F) { console.error("usage: node propose-fix.mjs <cloudformation|cdk|terraform>"); process.exit(2); }
 if (!F.autoFix) { console.log(`No automatic fix is available for ${F.name} yet.`); process.exit(3); }
+
+const target = resolveTargetPath(key, process.env.CHECK_PATH);
 
 const give = (msg) => { console.log(msg); process.exit(3); };
 const oneLine = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
@@ -31,7 +37,7 @@ let cleared = [];
 let recheckId = "";
 
 if (key === "cloudformation") {
-  const original = fs.readFileSync(CFN_TEMPLATE, "utf8");
+  const original = fs.readFileSync(target, "utf8");
   const plan = await fixPlan(original);
   const steps = Array.isArray(plan.steps) ? plan.steps : [];
   if (!steps.length || plan.after?.action !== "ALLOW" || (plan.residual ?? []).length) give("The service has no complete fix for this change. No pull request is opened.");
@@ -40,8 +46,8 @@ if (key === "cloudformation") {
   const github = githubContext();
   const recheck = summarize(check({ template: patchedText, ...requestOptions(), ...(github ? { github } : {}) }));
   if (recheck.denied) give("The patched template still fails the check. No pull request is opened.");
-  fs.writeFileSync(CFN_TEMPLATE, patchedText);
-  changedFiles = [CFN_TEMPLATE];
+  fs.writeFileSync(target, patchedText);
+  changedFiles = [target];
   what = steps.map((s) => oneLine(s.summary || "A property change"));
   risks = steps.map((s) => oneLine(s.riskNote)).filter(Boolean);
   cleared = steps.flatMap((s) => s.controlsCleared ?? []).map((k) => String(k).split("|")[0]);
@@ -52,10 +58,10 @@ if (key === "cloudformation") {
 // a plan) and check that. The edits are for .ts files in CDK and for .tf files in Terraform, nothing else.
 const SOURCE_FLAVOR = {
   cdk: { ext: "ts", build: (root) => execFileSync("npx", ["cdk", "synth", "--quiet"], { cwd: root, stdio: "pipe", timeout: 180000 }) },
-  terraform: { ext: "tf", build: () => execFileSync("bash", ["ci/terraform-plan.sh"], { stdio: "pipe", timeout: 180000 }) },
+  terraform: { ext: "tf", build: (root) => execFileSync("bash", [path.join(SCRIPT_DIR, "terraform-plan.sh"), root], { stdio: "pipe", timeout: 180000 }) },
 };
 if (SOURCE_FLAVOR[key]) {
-  const root = F.dir;
+  const root = target;
   const decision = JSON.parse(fs.readFileSync("decision.json", "utf8"));
   const failed = decision.reasons.filter((r) => r.kind === "CONTROL_FAILED");
   const recs = (decision.recommendations ?? []).filter((r) => r.kind === "edit" && Array.isArray(r.edits) && r.edits.length);

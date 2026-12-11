@@ -3,11 +3,14 @@
 A proof of concept: a security check that runs in a GitHub workflow **before** an infrastructure change can deploy.
 It supports three infrastructure-as-code flavors, each with its own folder and its own required check.
 
-| Flavor | Folder | What the check evaluates | Automatic fix |
+| Flavor | Default path here | What the check evaluates | Automatic fix |
 |---|---|---|---|
-| CloudFormation | `infra/cloudformation` | the template file | yes |
+| CloudFormation | `infra/cloudformation/bucket.json` | the template file | yes |
 | CDK | `infra/cdk` | the synthesized template, plus the TypeScript source for fix suggestions | yes (edits the source) |
 | Terraform | `infra/terraform` | the JSON of `terraform plan`, plus the `.tf` source for fix suggestions | yes (edits the source) |
+
+The paths are the `path` input of the action, so another repository uses its own layout. See
+[Use it in your repository](#use-it-in-your-repository).
 
 ## What happens on a pull request
 
@@ -38,23 +41,108 @@ It supports three infrastructure-as-code flavors, each with its own folder and i
   a link to the pull request.
 - **The check fails closed.** If the check cannot run, the job fails and the pull request cannot merge. This holds in
   audit mode too: audit mode softens a denial, never a check that did not run.
+- **The steps are a composite action.** `.github/actions/predeploy-check` holds them, with the paths, the mode and the
+  controls as inputs. This repository's workflow is one caller of it; another repository is another caller. The
+  scripts are read from the action, so a caller needs none of this repository's files.
 - **The fix bot is a GitHub App** with two permissions on this repository: contents (write) and pull requests (write).
-  It opens pull requests. It does not merge them.
+  It opens pull requests. It does not merge them. It is optional: with no app id and no private key the check still
+  runs and still comments.
 - **Branch protection** on `main` requires all three checks, and applies to administrators.
 
 ## Files
 
 | File | Job |
 |---|---|
-| `.github/workflows/predeploy-check.yml` | The workflow (one job per flavor) |
-| `ci/flavors.mjs` | The flavors and how each becomes a check request |
+| `.github/workflows/predeploy-check.yml` | The workflow of this repository (one job per flavor), which calls the action |
+| `.github/actions/predeploy-check/action.yml` | The composite action: the steps of one check, with inputs |
+| `ci/flavors.mjs` | The flavors, the path rules, and how each change becomes a check request |
+| `ci/target-path.mjs` | Prints what the check reads, so the action and the scripts share one set of defaults |
 | `ci/predeploy-check.mjs` | Calls the check, writes the result, sets the exit code |
 | `ci/propose-fix.mjs` | Gets a fix, applies it, checks the patched change again |
-| `ci/terraform-plan.sh` | Plans the Terraform change with placeholder credentials and writes `plan.json` |
+| `ci/terraform-plan.sh` | Plans the Terraform change in a given directory with placeholder credentials, writes `plan.json` |
 | `ci/post-comment.sh` | Posts or updates the flavor's comment on the pull request |
 | `ci/open-fix-pr.sh` | Opens the fix pull request as the bot |
 | `ci/lib.mjs` | Signed API call, result summary, fix appliers |
 | `ci/test.mjs` | Unit tests (`node --test ci/test.mjs`) |
+
+## Use it in your repository
+
+The check is a composite action, so another repository calls it with its own paths. Nothing has to be copied.
+
+```yaml
+name: predeploy-check
+
+on:
+  pull_request:
+
+permissions:
+  id-token: write        # short-lived cloud credentials through OIDC
+  contents: read
+  pull-requests: write   # post the result on the pull request
+
+jobs:
+  predeploy-check:
+    name: predeploy-check (terraform)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - uses: OWNER/predeploy-check-poc/.github/actions/predeploy-check@main
+        with:
+          flavor: terraform
+          path: live/network          # your directory, not this repository's
+          mode: audit                 # warn first; switch to enforce when you are ready
+          aws-role-arn: ${{ secrets.AWS_ROLE_ARN }}
+          check-api-url: ${{ secrets.CHECK_API_URL }}
+```
+
+Replace `OWNER` with the owner of this repository, and pin `@main` to a tag or a commit you trust. Add one job per
+flavor you use. The job name becomes the check name, so use the job name you want to require in branch protection.
+
+### Inputs
+
+| Input | Required | Default | What it means |
+|---|---|---|---|
+| `flavor` | yes | - | `cloudformation`, `cdk` or `terraform` |
+| `path` | no | this repository's layout | What to check, relative to the repository root: the template **file** for `cloudformation`, the **directory** for `cdk` and `terraform`. An absolute path, or a path with `..`, is refused |
+| `mode` | no | `enforce` | `enforce` fails the job on a denied change. `audit` only warns: the comment says the change would be blocked, and the fix bot still proposes a fix |
+| `controls` | no | `live` | `live` uses the security controls the target account has enabled. `default` uses the service's own fixed default set |
+| `aws-role-arn` | yes | - | The cloud role the job assumes through OIDC |
+| `check-api-url` | yes | - | The base URL of the check service |
+| `aws-region` | no | `us-east-1` | The region the request to the check service is signed for |
+| `fix-app-id` | no | empty | The GitHub App that opens the fix pull request. Empty opens no fix pull request; the comment stays |
+| `fix-app-private-key` | no | empty | The private key of that GitHub App. Empty opens no fix pull request |
+
+### The two secrets
+
+A composite action cannot read repository secrets, so the caller passes them as inputs. Store them as repository
+secrets and reference them in the workflow:
+
+- `AWS_ROLE_ARN` — the cloud role the job assumes. Never write the role in the workflow file.
+- `CHECK_API_URL` — the base URL of the check service. Never write the URL in the workflow file.
+
+For the fix bot, add `FIX_APP_PRIVATE_KEY` as a secret and the app id as a repository variable. Leave both out to run
+the check without a fix bot.
+
+### Permissions
+
+The workflow needs the three permissions in the snippet above. `id-token: write` lets the job get short-lived cloud
+credentials through OIDC, so no cloud key is stored. `contents: read` reads the change. `pull-requests: write` posts
+the result comment.
+
+### What the cloud role must allow
+
+Keep the role as small as it can be:
+
+- It may call the check service, and nothing else.
+- Its trust policy trusts the GitHub OIDC provider, and only your repository. Match the full repository name, not a
+  wildcard over the owner.
+- With `controls: live` the service reads the enabled security controls of the **target** account itself. That read is
+  the service's, not the role's, so the role needs no extra permission for it.
+- The role needs no permission to deploy, to read your infrastructure, or to write anything.
 
 ## Try it
 
