@@ -338,7 +338,8 @@ test("local check: one profile per account, the local route, the body without a 
   const { root, plan, planFile } = tfRepo();
   const calls = [];
   const deps = {
-    plan: (target) => { assert.equal(target, "deploy"); fs.writeFileSync(planFile, JSON.stringify(plan)); },
+    // The plan step writes the plan and, as `terraform init` does, a lock file.
+    plan: (target) => { assert.equal(target, "deploy"); fs.writeFileSync(planFile, JSON.stringify(plan)); fs.writeFileSync(path.join(root, "deploy", ".terraform.lock.hcl"), "# made by init\n"); },
     credentialSets: (profiles) => profiles.map((name) => ({ name, creds: { id: name } })),
     accountOf: (creds) => ({ dev: DEV, prod: PROD })[creds.id],
     apiUrl: (creds) => `https://api-${creds.id}`,
@@ -352,6 +353,11 @@ test("local check: one profile per account, the local route, the body without a 
   assert.deepEqual([r.overall.verdict, r.overall.denied, r.target], ["PASSED", true, "deploy"]);
   assert.match(r.text, /on this machine \(Terraform\) — ⚠ WOULD BE BLOCKED/);
   assert.equal(fs.existsSync(planFile), false, "the plan is not left in the working tree");
+  assert.equal(fs.existsSync(path.join(root, "deploy", ".terraform.lock.hcl")), false, "nor is a lock file this check made");
+  // A lock file the repository already has stays, with its content.
+  fs.writeFileSync(path.join(root, "deploy", ".terraform.lock.hcl"), "# committed\n");
+  localCheck(parseArgs(["terraform", "deploy", "--profile", "dev", "--profile", "prod"]), { ...deps, plan: () => fs.writeFileSync(planFile, JSON.stringify(plan)) }, root);
+  assert.equal(fs.readFileSync(path.join(root, "deploy", ".terraform.lock.hcl"), "utf8"), "# committed\n");
 });
 
 test("local check: an account with no profile is not checked, and one profile is the default account", () => {

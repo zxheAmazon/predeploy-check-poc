@@ -66,14 +66,20 @@ export function localCheck(args, deps, root = ".") {
   const F = FLAVORS[args.flavor];
   const target = resolveTargetPath(args.flavor, args.path);
   const planFile = path.join(root, target, "plan.json");
+  const lockFile = path.join(root, target, ".terraform.lock.hcl");
+  const hadLock = fs.existsSync(lockFile);
   let request;
   try {
     if (args.flavor === "terraform") deps.plan(target);
     // No workflow run exists, and the service sets the controls and the mode of a local check itself.
     request = buildRequest(args.flavor, root, { CHECK_PATH: target }).body;
   } finally {
-    // The plan can hold values of the configuration. It is not left in the working tree.
-    if (args.flavor === "terraform") fs.rmSync(planFile, { force: true });
+    // The plan can hold values of the configuration. It is not left in the working tree. Nor is a lock file that
+    // `terraform init` made for this check: a lock file that was there before stays as it was.
+    if (args.flavor === "terraform") {
+      fs.rmSync(planFile, { force: true });
+      if (!hadLock) fs.rmSync(lockFile, { force: true });
+    }
   }
   const body = Object.fromEntries(["template", "plan", "source"].filter((k) => request[k] !== undefined).map((k) => [k, request[k]]));
 
