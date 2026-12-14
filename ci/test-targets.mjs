@@ -81,6 +81,8 @@ test("providers: a value that is not literal names no account, and the reason sa
   assert.equal(one(`  # allowed_account_ids = ["${DEV}"]\n  region = "us-east-1"`).account, null);
   assert.equal(one(`  default_tags {\n    tags = { allowed_account_ids = "${DEV}" }\n  }`).account, null);
   assert.equal(one(`  endpoints {\n    assume_role = "arn:aws:iam::${DEV}:role/x"\n  }`).account, null);
+  // A role ARN that is not a plain literal (an interpolation in the role path) names no account: it is not read as one.
+  assert.equal(one('  assume_role {\n    role_arn = "arn:aws:iam::' + DEV + ':role/team-${var.env}"\n  }').account, null);
 });
 
 test("providers: no provider block gives the implicit default, and a provider configured twice is refused", () => {
@@ -382,6 +384,20 @@ test("local check: an account with no profile is not checked, and one profile is
   const bodies = [];
   const cfn = localCheck(parseArgs(["cloudformation", "t.json"]), { ...deps, plan: () => { throw new Error("no plan for a template"); }, call: (m, route, body) => { bodies.push(Object.keys(body)); return { status: 200, body: { ...decisionOf(DEV), target: { accountId: DEV } } }; } }, root);
   assert.deepEqual([cfn.result.rows.map((x) => [x.account, x.status]), bodies], [[[DEV, "CHECKED"]], [["template"]]]);
+});
+
+test("local check: two profiles of one account are one target, and the first profile signs the check", () => {
+  const { root, plan, planFile } = tfRepo();
+  const used = [];
+  const deps = {
+    plan: () => fs.writeFileSync(planFile, JSON.stringify(plan)),
+    credentialSets: (profiles) => profiles.map((name) => ({ name, creds: { id: name } })),
+    accountOf: () => DEV,
+    apiUrl: (creds) => `https://api-${creds.id}`,
+    call: (m, route, body, to) => { used.push(to.creds.id); return { status: 200, body: decisionOf(DEV) }; },
+  };
+  localCheck(parseArgs(["terraform", "deploy", "--profile", "first", "--profile", "second", "--default-account", DEV]), deps, root);
+  assert.deepEqual(used, ["first"], "one account is checked once, with the first profile");
 });
 
 // ---------------------------------------------------------------- the MCP server
