@@ -6,6 +6,12 @@ description: >-
 # A composite action cannot read repository secrets, so the caller passes the role, the API URL and the fix bot's
 # private key as inputs. No input value is printed: every step reads the values from the environment, and the
 # validation messages name the input, never its value.
+#
+# Two ways to say where the check runs. Give exactly one of them.
+#   One account:  aws-role-arn and check-api-url. The job signs in to that role and calls that service.
+#   By target:    aws-role-name. The role's account follows the target of each resource: the job reads the accounts
+#                 from the code, signs in to the role of that name in each one, reads that account's API URL from a
+#                 parameter, and checks each account's resources there. The workflow file holds no ARN and no URL.
 inputs:
   flavor:
     description: "The infrastructure-as-code flavor: cloudformation, cdk or terraform."
@@ -26,11 +32,25 @@ inputs:
     required: false
     default: live
   aws-role-arn:
-    description: "The cloud role the job assumes through OIDC. Pass a repository secret."
-    required: true
+    description: "One account: the cloud role the job assumes through OIDC. Pass a repository secret."
+    required: false
+    default: ""
   check-api-url:
-    description: "The base URL of the check service. Pass a repository secret."
-    required: true
+    description: "One account: the base URL of the check service. Pass a repository secret."
+    required: false
+    default: ""
+  aws-role-name:
+    description: >-
+      By target: the name of the role the job assumes in every target account, with its path (for example
+      checks/predeploy-check-0123abcd). The account comes from the code, so this value is the same for every account.
+    required: false
+    default: ""
+  default-account:
+    description: >-
+      By target: the account of a resource whose provider names no account, and of a CloudFormation or CDK change.
+      12 digits, in quotes. Empty means such a resource is reported as not checked.
+    required: false
+    default: ""
   aws-region:
     description: "The region the request to the check service is signed for."
     required: false
@@ -65,8 +85,21 @@ runs:
         CHECK_PATH: ${{ inputs.path }}
         CHECK_MODE: ${{ inputs.mode }}
         CHECK_CONTROLS: ${{ inputs.controls }}
+        ROLE_ARN: ${{ inputs.aws-role-arn }}
+        ROLE_NAME: ${{ inputs.aws-role-name }}
+        API_URL: ${{ inputs.check-api-url }}
+        DEFAULT_ACCOUNT: ${{ inputs.default-account }}
       run: |
         set -euo pipefail
+        if [ -n "$ROLE_NAME" ] && { [ -n "$ROLE_ARN" ] || [ -n "$API_URL" ]; }; then
+          echo "give aws-role-name, or aws-role-arn with check-api-url, not both"; exit 1
+        fi
+        if [ -z "$ROLE_NAME" ] && { [ -z "$ROLE_ARN" ] || [ -z "$API_URL" ]; }; then
+          echo "give aws-role-name, or aws-role-arn with check-api-url"; exit 1
+        fi
+        if [ -n "$DEFAULT_ACCOUNT" ] && ! [[ "$DEFAULT_ACCOUNT" =~ ^[0-9]{12}$ ]]; then
+          echo "default-account must be 12 digits, in quotes"; exit 1
+        fi
         scripts="$(cd "${GITHUB_ACTION_PATH}/../../.." && pwd)/ci"
         if [ ! -f "${scripts}/predeploy-check.mjs" ]; then
           echo "the check scripts were not found under the action"
@@ -96,12 +129,27 @@ runs:
       shell: bash
       run: bash "${{ steps.target.outputs.scripts }}/terraform-plan.sh" "${{ steps.target.outputs.path }}"
 
+    # One account: the credentials of the one role, for every later step.
     - name: Get short-lived credentials (OIDC)
+      if: ${{ inputs.aws-role-arn != '' }}
       uses: aws-actions/configure-aws-credentials@v4
       with:
         role-to-assume: ${{ inputs.aws-role-arn }}
         aws-region: ${{ inputs.aws-region }}
         mask-aws-account-id: true
+
+    # By target: GitHub's OIDC token for AWS STS. A run step cannot ask for it, so this step does and hands it to the
+    # check step only. The check script signs in to the role of each target account with it. The token is masked in
+    # the log, it is valid for minutes, and it is useful only to a role that trusts this repository's pull requests.
+    - name: Get the OIDC token
+      id: oidc
+      if: ${{ inputs.aws-role-name != '' }}
+      uses: actions/github-script@v7
+      with:
+        script: |
+          const token = await core.getIDToken('sts.amazonaws.com');
+          core.setSecret(token);
+          core.setOutput('token', token);
 
     # CHECK_* say where this check ran. The service stores them with the result, so a console can link the check to
     # this pull request, commit and workflow run.
@@ -110,6 +158,10 @@ runs:
       shell: bash
       env:
         CHECK_API_URL: ${{ inputs.check-api-url }}
+        CHECK_ROLE_NAME: ${{ inputs.aws-role-name }}
+        CHECK_DEFAULT_ACCOUNT: ${{ inputs.default-account }}
+        CHECK_REGION: ${{ inputs.aws-region }}
+        CHECK_OIDC_TOKEN: ${{ steps.oidc.outputs.token }}
         CHECK_PATH: ${{ inputs.path }}
         CHECK_MODE: ${{ inputs.mode }}
         CHECK_CONTROLS: ${{ inputs.controls }}
@@ -132,9 +184,10 @@ runs:
     # A denied change from this repository (not a fork, and not a fix branch itself) gets a proposed fix. The
     # condition reads `evaluated`, what the controls say, so audit mode also proposes a fix. `evaluated` is unset when
     # the check could not run, so a job that failed closed proposes nothing. With no fix bot, no fix is proposed.
+    # A fix is proposed for a check of one account only: the fix step calls one service with one set of credentials.
     - name: Propose a fix
       id: fix
-      if: ${{ !cancelled() && steps.check.outputs.evaluated == 'DENY' && github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.head_ref, 'predeploy-fix/') && inputs.fix-app-id != '' && inputs.fix-app-private-key != '' }}
+      if: ${{ !cancelled() && inputs.aws-role-arn != '' && steps.check.outputs.evaluated == 'DENY' && github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.head_ref, 'predeploy-fix/') && inputs.fix-app-id != '' && inputs.fix-app-private-key != '' }}
       shell: bash
       env:
         CHECK_API_URL: ${{ inputs.check-api-url }}

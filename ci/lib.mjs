@@ -9,13 +9,18 @@ import { execFileSync } from "node:child_process";
 const FORBIDDEN_KEYS = new Set(["__proto__", "prototype", "constructor"]);
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 
-/** One signed call to the check API. Returns { status, body } with body parsed as JSON when possible. */
-export function signedCall(method, route, body) {
-  const base = process.env.CHECK_API_URL;
-  const id = process.env.AWS_ACCESS_KEY_ID;
-  const secret = process.env.AWS_SECRET_ACCESS_KEY;
-  const token = process.env.AWS_SESSION_TOKEN;
-  const region = process.env.AWS_REGION || "us-east-1";
+/**
+ * One signed call to the check API. Returns { status, body } with body parsed as JSON when possible.
+ * `to` names the API and the credentials: { base, creds: { id, secret, token }, region }. Each part defaults to the
+ * environment, which is what the workflow's OIDC step sets for a check of one account. A check of several accounts
+ * passes them, one set per account.
+ */
+export function signedCall(method, route, body, to = {}) {
+  const base = to.base ?? process.env.CHECK_API_URL;
+  const id = to.creds ? to.creds.id : process.env.AWS_ACCESS_KEY_ID;
+  const secret = to.creds ? to.creds.secret : process.env.AWS_SECRET_ACCESS_KEY;
+  const token = to.creds ? to.creds.token : process.env.AWS_SESSION_TOKEN;
+  const region = to.region ?? (process.env.AWS_REGION || "us-east-1");
   if (!base || !id || !secret) throw new Error("the check API URL or the AWS credentials are not set");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "predeploy-"));
   try {
@@ -44,10 +49,10 @@ export function signedCall(method, route, body) {
 /**
  * Check one change. The body is { template } (CloudFormation or a CDK synth, with optional { source } for fix
  * suggestions) or { plan } (terraform show -json). Throws when the service gives no usable decision, so the caller
- * fails closed.
+ * fails closed. `route` is /v1/checks for a pull request and /v1/local-checks for a check on a developer's machine.
  */
-export function check(body, call = signedCall) {
-  const r = call("POST", "/v1/checks", body);
+export function check(body, call = signedCall, route = "/v1/checks") {
+  const r = call("POST", route, body);
   const d = r.body;
   if (r.status !== 200 || !d || !["ALLOW", "DENY"].includes(d.evaluatedAction) || !Array.isArray(d.reasons)) {
     throw new Error(`the check service returned no decision (HTTP ${r.status})`);
@@ -95,7 +100,8 @@ export function summarize(decision) {
   return { blocked, denied, audit: denied && !blocked, controlSet: controlSetPhrase(decision), checkId: String(decision.decisionId ?? "").slice(0, 12), problems };
 }
 
-const cell = (s) => String(s).replace(/\|/g, "\\|").replace(/\s+/g, " ").trim();
+/** One table cell: a pipe is escaped and line breaks become spaces, so a value cannot break the table. */
+export const cell = (s) => String(s).replace(/\|/g, "\\|").replace(/\s+/g, " ").trim();
 
 /** The hidden first line that identifies this flavor's comment, so a later run updates it in place. */
 export const marker = (flavor) => `<!-- predeploy-check:${flavor} -->`;

@@ -63,7 +63,12 @@ The paths are the `path` input of the action, so another repository uses its own
 | `ci/post-comment.sh` | Posts or updates the flavor's comment on the pull request |
 | `ci/open-fix-pr.sh` | Opens the fix pull request as the bot |
 | `ci/lib.mjs` | Signed API call, result summary, fix appliers |
-| `ci/test.mjs` | Unit tests (`node --test ci/test.mjs`) |
+| `ci/tf-providers.mjs` | Reads the account of each Terraform provider block, and writes the override file of the plan |
+| `ci/targets.mjs` | The check of several accounts: finds the accounts, runs one check per account, writes one result |
+| `ci/aws.mjs` | Sign-in to a role with the OIDC token, and the read of an account's API URL, without an SDK |
+| `ci/local-check.mjs` | The check on a developer's machine, before a pull request |
+| `mcp/server.mjs` | An MCP server with one tool, `predeploy_check`, for a coding assistant |
+| `ci/test.mjs`, `ci/test-targets.mjs` | Unit tests (`node --test ci/test.mjs ci/test-targets.mjs`) |
 
 ## Use it in your repository
 
@@ -110,8 +115,10 @@ flavor you use. The job name becomes the check name, so use the job name you wan
 | `path` | no | this repository's layout | What to check, relative to the repository root: the template **file** for `cloudformation`, the **directory** for `cdk` and `terraform`. An absolute path, or a path with `..`, is refused |
 | `mode` | no | `enforce` | `enforce` fails the job on a denied change. `audit` only warns: the comment says the change would be blocked, and the fix bot still proposes a fix |
 | `controls` | no | `live` | `live` uses the security controls the target account has enabled. `default` uses the service's own fixed default set |
-| `aws-role-arn` | yes | - | The cloud role the job assumes through OIDC |
-| `check-api-url` | yes | - | The base URL of the check service |
+| `aws-role-arn` | one account | - | The cloud role the job assumes through OIDC |
+| `check-api-url` | one account | - | The base URL of the check service |
+| `aws-role-name` | by target | - | The name of the role, with its path, that exists in every target account. See [Several target accounts](#several-target-accounts) |
+| `default-account` | no | empty | By target: the account of a resource whose provider names no account, and of a CloudFormation or CDK change. 12 digits, in quotes |
 | `aws-region` | no | `us-east-1` | The region the request to the check service is signed for |
 | `fix-app-id` | no | empty | The GitHub App that opens the fix pull request. Empty opens no fix pull request; the comment stays |
 | `fix-app-private-key` | no | empty | The private key of that GitHub App. Empty opens no fix pull request |
@@ -126,6 +133,39 @@ secrets and reference them in the workflow:
 
 For the fix bot, add `FIX_APP_PRIVATE_KEY` as a secret and the app id as a repository variable. Leave both out to run
 the check without a fix bot.
+
+### Several target accounts
+
+One change can deploy to several accounts: a Terraform configuration with one `provider "aws"` block per account.
+Each account has its own check service and its own enabled controls, so the change is checked once per account, and
+each account's service decides for its own resources only.
+
+Give the action `aws-role-name` instead of `aws-role-arn` and `check-api-url`:
+
+```yaml
+      - uses: OWNER/predeploy-check-poc/.github/actions/predeploy-check@main
+        with:
+          flavor: terraform
+          path: live/network
+          aws-role-name: checks/predeploy-check-0123abcd   # the same name in every account
+          default-account: "111122223333"                  # optional
+```
+
+What the job does then:
+
+1. It reads the account of each provider block from the code: one literal account in `allowed_account_ids`, or a
+   literal role ARN in `assume_role`. No account is written in the workflow file.
+2. For each account it signs in to the role of that name with GitHub's OIDC token, reads that account's API URL from
+   the parameter `/c2c/predeploy-check/api-url`, and sends the plan there.
+3. It posts one comment with one row per account. The worst row decides the job.
+
+Rules that hold in this mode:
+
+- **A part that was not checked did not pass.** An account that refuses the sign-in, a provider that names no
+  account, and a service that answers for another account each give a "Not checked" row, and the job fails.
+- A provider whose account is built from a variable names no account here. Set `default-account`, or write the account
+  as a literal value.
+- The fix bot is not available in this mode yet.
 
 ### Permissions
 
@@ -143,6 +183,34 @@ Keep the role as small as it can be:
 - With `controls: live` the service reads the enabled security controls of the **target** account itself. That read is
   the service's, not the role's, so the role needs no extra permission for it.
 - The role needs no permission to deploy, to read your infrastructure, or to write anything.
+
+## Check before the pull request
+
+The same check runs on a developer's machine, before a commit. It calls the same service with the developer's own
+AWS credentials, so the answer is what the pull request will get. The answer is advice: the service never blocks a
+local check, and the check of the pull request stays the decision.
+
+```bash
+# from the root of your repository; one profile per target account
+node /path/to/predeploy-check-poc/ci/local-check.mjs terraform live/network --profile dev --profile prod
+```
+
+- Needs Node 20, curl, the AWS CLI (2.10 or later) and, for Terraform, the `terraform` binary.
+- The developer's role needs two permissions in each account: call `POST /v1/local-checks` of the check API, and
+  read the parameter `/c2c/predeploy-check/api-url`. The service's stack has a managed policy with exactly these two.
+- The Terraform plan runs on the machine with placeholder credentials. The plan file is removed after the check.
+- An account with no profile is reported as "Not checked".
+- Exit code 0 by default. With `--fail-on-deny` it is 1 on a denial and 2 when a part was not checked, so a git
+  `pre-push` hook can use it.
+
+### In a coding assistant (MCP)
+
+`mcp/server.mjs` is an MCP server (stdio) with one tool, `predeploy_check`. The assistant calls it after it edits
+infrastructure code and reads the failed controls back. Register it with the workspace as the working directory:
+
+```json
+{ "command": "node", "args": ["/path/to/predeploy-check-poc/mcp/server.mjs"], "env": { "PREDEPLOY_PROFILES": "dev,prod" } }
+```
 
 ## Try it
 
