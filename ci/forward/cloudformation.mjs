@@ -1,5 +1,5 @@
 // VENDORED from the check service's source package, forward/src/cloudformation.mjs
-// Source commit: 9c0540e479e7191e7a82721d9ebf669da1d06fd0
+// Source commit: 4265d21f3078ec45febd40dbf70e5fb239a4aba6
 // Do not edit here. Change it there, run its tests, and copy the file again (ci/forward/README.md).
 // CloudFormation and SAM template -> forward index records.
 //
@@ -122,8 +122,8 @@ export function yamlResourceRanges(src) {
   return out;
 }
 
-export function resourceRanges(file) {
-  const src = fs.readFileSync(file, "utf8");
+// `src` is the text of the file when the caller has read it already, so the file is read once.
+export function resourceRanges(file, src = fs.readFileSync(file, "utf8")) {
   return file.endsWith(".json") || src.trimStart().startsWith("{") ? jsonResourceRanges(src) : yamlResourceRanges(src);
 }
 
@@ -131,16 +131,29 @@ export function resourceRanges(file) {
 
 export function indexTemplate(file, { repoRoot = null, repo = null, commit = null, stack = null, join = null, transforms = [] } = {}) {
   const src = fs.readFileSync(file, "utf8");
-  const parsed = file.endsWith(".json") || src.trimStart().startsWith("{") ? JSON.parse(src) : null;
-  const ranges = resourceRanges(file);
-  const declared = parsed ? Object.keys(parsed.Resources || {}) : [...ranges.keys()];
   const rel = repoRoot ? path.relative(path.resolve(repoRoot), path.resolve(file)) : file;
-  const transform = parsed?.Transform ?? null;
+  let parsed = null;
+  if (file.endsWith(".json") || src.trimStart().startsWith("{")) {
+    // A malformed JSON template is one record that says so, never an exception that ends the whole index run.
+    try { parsed = JSON.parse(src); }
+    catch (e) {
+      return [makeRecord({
+        codeType: "cloudformation", repo, commit, file: null, stack,
+        method: METHOD.CFN_TEMPLATE_BLOCK, confidence: CONFIDENCE.NO_RANGE, code: CODE.BLOCK_NOT_FOUND,
+        notes: [`${rel} is not valid JSON, so no resource was located in it: ${String(e?.message ?? e)}`],
+      })];
+    }
+  }
+  const ranges = resourceRanges(file, src);
+  const declared = parsed ? Object.keys(parsed.Resources || {}) : [...ranges.keys()];
+  const transform = parsed ? parsed.Transform ?? null : yamlTransform(src);
+  // Split once: the type of each YAML resource is read from the lines of its own range.
+  const yamlLines = parsed ? null : src.split("\n");
   const records = [];
 
   for (const logicalId of declared) {
     const r = ranges.get(logicalId);
-    const resourceType = parsed ? parsed.Resources?.[logicalId]?.Type ?? null : typeFromYaml(src, logicalId);
+    const resourceType = parsed ? parsed.Resources?.[logicalId]?.Type ?? null : typeFromYaml(yamlLines, r);
     const arn = resolveArn(join, { logicalId, stack, resourceType });
     const notes = [];
     if (transform) notes.push(`template declares Transform ${JSON.stringify(transform)}: the deployed resource set is the processed template, which this index does not read`);
@@ -149,7 +162,7 @@ export function indexTemplate(file, { repoRoot = null, repo = null, commit = nul
       notes.push("nested stack: its own resources are declared in another template, which this index does not follow");
     }
     records.push(makeRecord({
-      codeType: parsed?.Transform ? "sam" : "cloudformation",
+      codeType: isServerless(transform) ? "sam" : "cloudformation",
       repo, commit,
       file: r ? rel : null,
       startLine: r?.startLine ?? null,
@@ -169,12 +182,48 @@ export function indexTemplate(file, { repoRoot = null, repo = null, commit = nul
   return records;
 }
 
-function typeFromYaml(src, logicalId) {
-  const ranges = yamlResourceRanges(src);
-  const r = ranges.get(logicalId);
+// The top-level `Transform` of a YAML template: a name, a list of names, or null when the template declares none.
+// A SAM template is normally YAML (`Transform: AWS::Serverless-2016-10-31`), so reading it from JSON alone made every
+// YAML SAM template look like a complete CloudFormation template. Read as text, like the rest of the YAML path: the
+// scalar form, the flow list (`[a, b]`) and the block list (`- a` lines) are the three forms a template uses.
+export function yamlTransform(src) {
+  const lines = src.split("\n");
+  const i = lines.findIndex((l) => /^Transform\s*:/.test(l));
+  if (i < 0) return null;
+  const name = (s) => s.replace(/\s+#.*$/, "").trim().replace(/^['"]|['"]$/g, "");
+  const inline = name(lines[i].replace(/^Transform\s*:/, ""));
+  if (inline.startsWith("[")) {
+    const items = inline.replace(/^\[|\]$/g, "").split(",").map(name).filter(Boolean);
+    return items.length ? items : null;
+  }
+  if (inline) return inline;
+  const items = [];
+  for (const l of lines.slice(i + 1)) {
+    if (!l.trim() || /^\s*#/.test(l)) continue;
+    const m = /^\s*-\s+(.*)$/.exec(l);
+    if (!m) break;
+    items.push(name(m[1]));
+  }
+  return items.length ? items : null;
+}
+
+// SAM is the AWS::Serverless transform. Another transform (AWS::Include, a macro) also changes the deployed resource
+// set, and the note on the record says so, but the template is not a SAM template.
+const isServerless = (transform) => [].concat(transform ?? []).some((t) => typeof t === "string" && /^AWS::Serverless-/.test(t));
+
+// The Type of one YAML resource, read from the lines of its range. The caller passes the range it already has: a
+// second scan of the whole template for each resource made the index quadratic in the number of resources.
+function typeFromYaml(lines, r) {
   if (!r) return null;
-  for (const line of src.split("\n").slice(r.startLine, r.endLine)) {
-    const m = /^\s*Type\s*:\s*['"]?([A-Za-z0-9:]+)['"]?/.exec(line);
+  // The range starts on the line after the resource key. The shallowest content line in it is the property level, and
+  // only a `Type:` at that level is the resource's own. A nested property named Type (an SSM parameter's
+  // `Type: String`) sits deeper and can come first, because YAML does not order keys.
+  const body = lines.slice(r.startLine, r.endLine).filter((l) => l.trim() && !/^\s*#/.test(l));
+  if (!body.length) return null;
+  const indent = Math.min(...body.map((l) => /^ */.exec(l)[0].length));
+  for (const line of body) {
+    if (/^ */.exec(line)[0].length !== indent) continue;
+    const m = /^\s*['"]?Type['"]?\s*:\s*['"]?([A-Za-z0-9:]+)['"]?/.exec(line);
     if (m) return m[1];
   }
   return null;

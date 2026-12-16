@@ -1,5 +1,5 @@
 // VENDORED from the check service's source package, forward/src/model.mjs
-// Source commit: 9c0540e479e7191e7a82721d9ebf669da1d06fd0
+// Source commit: 4265d21f3078ec45febd40dbf70e5fb239a4aba6
 // Do not edit here. Change it there, run its tests, and copy the file again (ci/forward/README.md).
 // The forward index record: one row per (code range -> resource). The reverse tracers in remediate/
 // answer "ARN -> code". This answers "code -> resource", which is what a pull request check needs.

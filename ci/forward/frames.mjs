@@ -1,5 +1,5 @@
 // VENDORED from the check service's source package, forward/src/frames.mjs
-// Source commit: 9c0540e479e7191e7a82721d9ebf669da1d06fd0
+// Source commit: 4265d21f3078ec45febd40dbf70e5fb239a4aba6
 // Do not edit here. Change it there, run its tests, and copy the file again (ci/forward/README.md).
 // Parse the frames of an `aws:cdk:creationStack` metadata entry.
 //

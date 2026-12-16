@@ -1,5 +1,5 @@
 // VENDORED from the check service's source package, forward/src/cdk.mjs
-// Source commit: 9c0540e479e7191e7a82721d9ebf669da1d06fd0
+// Source commit: 4265d21f3078ec45febd40dbf70e5fb239a4aba6
 // Do not edit here. Change it there, run its tests, and copy the file again (ci/forward/README.md).
 // CDK cloud assembly -> forward index records.
 //
@@ -7,6 +7,7 @@
 // position still produces a row with a `code`. Walking the metadata instead would hide every miss,
 // which is the "absence is not success" rule in AGENTS.md applied to provenance.
 
+import fs from "node:fs";
 import path from "node:path";
 import { readAssembly, treeResources, templateResources, creationStackFor, logicalIdFor } from "./assembly.mjs";
 import { declarationSite, droppedFrames, parseFrame, isLibraryFrame } from "./frames.mjs";
@@ -76,8 +77,37 @@ export function inferRepoRoot(assemblyDir) {
     while (i < prefix.length && i < parts.length && prefix[i] === parts[i]) i++;
     prefix = prefix.slice(0, i);
   }
-  const root = prefix.join("/");
+  const root = repositoryRootOf(prefix.join("/"), new Set(dirs).size === 1);
   return root && root !== "/" ? root : null;
+}
+
+// The directory names an app keeps its source in. Frames that all sit in one of these are not the root of the checkout.
+const SOURCE_DIRS = new Set(["lib", "src", "bin", "stacks", "constructs"]);
+
+/**
+ * The checkout root for the directory the author frames share.
+ *
+ * The common directory of the frames is the root only when they are spread over several directories (`bin/` and
+ * `lib/`). When every frame is in ONE directory (a small app written entirely in `lib/`), that directory is a source
+ * directory and its parent is the root: taking it as the root made every path lose its first segment
+ * (`demo-bucket-stack.ts` for `lib/demo-bucket-stack.ts`). So:
+ *   1. On the machine that ran the synth the directories exist: walk up to the nearest `.git`, which is the repository
+ *      root `repoRoot` means, or else to the nearest `cdk.json`.
+ *   2. On another machine nothing can be read, so when all frames share one directory and its name is a conventional
+ *      source directory name, step up out of it (and out of `src/stacks` in two steps).
+ * What this still gets wrong: frames spread over `src/stacks` and `src/constructs` only, on another machine (the common
+ * directory is `src`, one level too deep). `--repo-root <dir>` sets the root and is exact.
+ */
+export function repositoryRootOf(common, allInOneDir) {
+  for (const marker of [".git", "cdk.json"]) {
+    for (let d = common; d && d !== "/" && d !== "."; d = path.dirname(d)) {
+      if (fs.existsSync(path.join(d, marker))) return d;
+    }
+  }
+  if (!allInOneDir) return common;
+  let d = common;
+  while (SOURCE_DIRS.has(path.basename(d))) d = path.dirname(d);
+  return d;
 }
 
 function buildRecord({ asm, stack, res, constructPath, repoRoot, repo, commit, join }) {
@@ -101,9 +131,11 @@ function buildRecord({ asm, stack, res, constructPath, repoRoot, repo, commit, j
       confidence: CONFIDENCE.NO_RANGE,
       code: CODE.NO_STACK_TRACE,
       notes: [
-        stack.metadataSource === "none"
-          ? "the assembly carries no construct metadata at all: synth ran without CDK_DEBUG=true"
-          : `no aws:cdk:creationStack entry for construct path ${constructPath ?? "(unknown)"}`,
+        stack.metadataError
+          ? `the construct metadata could not be read, so no creation stack is known: ${stack.metadataError}`
+          : stack.metadataSource === "none"
+            ? "the assembly carries no construct metadata at all: synth ran without CDK_DEBUG=true"
+            : `no aws:cdk:creationStack entry for construct path ${constructPath ?? "(unknown)"}`,
       ],
     });
   }

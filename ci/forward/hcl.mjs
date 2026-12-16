@@ -1,5 +1,5 @@
 // VENDORED from the check service's source package, forward/src/hcl.mjs
-// Source commit: 9c0540e479e7191e7a82721d9ebf669da1d06fd0
+// Source commit: 4265d21f3078ec45febd40dbf70e5fb239a4aba6
 // Do not edit here. Change it there, run its tests, and copy the file again (ci/forward/README.md).
 // A position-keeping block index for Terraform HCL.
 //
@@ -20,13 +20,16 @@ import path from "node:path";
 
 const SKIP_DIRS = new Set([".git", "node_modules", ".terraform", "dist", "build"]);
 
-export function findTfFiles(dir, out = []) {
+// The .tf files under dir, in name order (directory order differs between machines). With `recursive: false` only
+// the files of dir itself: that is one Terraform module.
+export function findTfFiles(dir, out = [], { recursive = true } = {}) {
   let entries;
   try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return out; }
+  entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   for (const e of entries) {
     if (SKIP_DIRS.has(e.name)) continue;
     const p = path.join(dir, e.name);
-    if (e.isDirectory()) findTfFiles(p, out);
+    if (e.isDirectory()) { if (recursive) findTfFiles(p, out, { recursive }); }
     else if (e.name.endsWith(".tf")) out.push(p);
   }
   return out;
@@ -91,10 +94,13 @@ export function parseBlocks(file, src) {
   return blocks;
 }
 
-// Every block of every .tf file under dir, plus an index by kind and labels.
+// Every block of the .tf files of ONE module directory, plus an index by kind and labels. A Terraform module is the
+// files of one directory; a sub-directory is another module, reached through `moduleDir`. Reading sub-directories
+// here put a child module's blocks under its parent: a resource name used in both looked ambiguous, and a
+// `module "x"` call could be taken from the wrong directory.
 export function indexDirectory(dir) {
   const blocks = [];
-  for (const f of findTfFiles(dir)) {
+  for (const f of findTfFiles(dir, [], { recursive: false })) {
     blocks.push(...parseBlocks(f, fs.readFileSync(f, "utf8")));
   }
   const byKey = new Map();

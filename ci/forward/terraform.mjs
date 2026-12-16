@@ -1,5 +1,5 @@
 // VENDORED from the check service's source package, forward/src/terraform.mjs
-// Source commit: 9c0540e479e7191e7a82721d9ebf669da1d06fd0
+// Source commit: 4265d21f3078ec45febd40dbf70e5fb239a4aba6
 // Do not edit here. Change it there, run its tests, and copy the file again (ci/forward/README.md).
 // Terraform plan JSON -> forward index records.
 //
@@ -105,7 +105,7 @@ export function indexPlan(plan, { dir, repoRoot = null, repo = null, commit = nu
       if (!index) {
         records.push(makeRecord({ ...base, ...arn, method: METHOD.TF_PLAN_TO_HCL, code: CODE.MODULE_DIR_UNKNOWN,
           notes: [`${inst.moduleAddress} has no entry in .terraform/modules/modules.json; run terraform init in ${dir}`],
-          callSites: callSiteFor(rootIndex, inst.moduleAddress, root) }));
+          callSites: callSitesFor(rootIndex, inst.moduleAddress, root, dir, moduleIndexes) }));
         continue;
       }
       notes.push(`declared in child module ${inst.moduleAddress}`);
@@ -130,21 +130,37 @@ export function indexPlan(plan, { dir, repoRoot = null, repo = null, commit = nu
       method: METHOD.TF_PLAN_TO_HCL,
       confidence: ambiguous ? CONFIDENCE.AMBIGUOUS : CONFIDENCE.EXACT_MATCH,
       code: ambiguous ? CODE.BLOCK_AMBIGUOUS : null,
-      callSites: inst.moduleAddress ? callSiteFor(rootIndex, inst.moduleAddress, root) : [],
+      callSites: inst.moduleAddress ? callSitesFor(rootIndex, inst.moduleAddress, root, dir, moduleIndexes) : [],
       notes,
     }));
   }
   return records;
 }
 
-// The `module "x" { ... }` call in the root configuration. The brief asks for the call site as well
-// as the declaration, because a changed module input changes the resource without touching the
-// module's own code.
-function callSiteFor(rootIndex, moduleAddress, root) {
-  const name = moduleAddress.replace(/\[[^\]]*\]/g, "").split(".")[1];
-  const b = rootIndex ? moduleBlock(rootIndex, name) : null;
-  if (!b) return [];
-  return [{ file: path.relative(root, b.file), startLine: b.startLine, endLine: b.endLine, label: `module "${name}"` }];
+// Every `module "x" { ... }` call that brings a resource in, the direct parent first and the root configuration last.
+// A changed module input changes the resource without touching the module's own code, so the call is reported as well
+// as the declaration. For `module.storage.module.logbucket` the direct parent is the `module "logbucket"` call, which
+// is written in the storage module's own directory; the `module "storage"` call is in the root. Naming only the
+// outermost call would send a reader to the wrong one. A level whose directory or call block is not found is left
+// out, never guessed.
+function callSitesFor(rootIndex, moduleAddress, root, dir, moduleIndexes) {
+  const names = moduleAddress.replace(/\[[^\]]*\]/g, "").split(".").filter((_, i) => i % 2 === 1);
+  const sites = [];
+  for (let i = names.length - 1; i >= 0; i--) {
+    let index = rootIndex;
+    if (i > 0) {
+      // The call of names[i] is written in the module one level up.
+      const parent = names.slice(0, i).map((n) => `module.${n}`).join(".");
+      if (!moduleIndexes.has(parent)) {
+        const md = moduleDir(dir, parent);
+        moduleIndexes.set(parent, md ? indexDirectory(md) : null);
+      }
+      index = moduleIndexes.get(parent);
+    }
+    const b = index ? moduleBlock(index, names[i]) : null;
+    if (b) sites.push({ file: path.relative(root, b.file), startLine: b.startLine, endLine: b.endLine, label: `module "${names[i]}"` });
+  }
+  return sites;
 }
 
 // Terraform state -> ARN. The plan has no ARN for a resource it is about to create: every `arn`

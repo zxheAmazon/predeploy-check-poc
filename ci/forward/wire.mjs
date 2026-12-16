@@ -1,5 +1,5 @@
 // VENDORED from the check service's source package, forward/src/wire.mjs
-// Source commit: 9c0540e479e7191e7a82721d9ebf669da1d06fd0
+// Source commit: 4265d21f3078ec45febd40dbf70e5fb239a4aba6
 // Do not edit here. Change it there, run its tests, and copy the file again (ci/forward/README.md).
 // Forward index records -> the `locations` field of a check request.
 //
@@ -98,11 +98,18 @@ export function toCheckLocations(records, { max = MAX_LOCATIONS, maxRanges = MAX
       confidence: r.confidence ?? null,
       code: hasRange(r) ? r.code ?? null : r.code,
       reason: null,
-      ranges: (r.callSites ?? []).slice(0, maxRanges).map((c) => ({ file: c.file, startLine: c.startLine, endLine: c.endLine ?? c.startLine, label: c.label ?? null })),
+      // Each call site carries its own file and lines, and the service checks each on its own, so one with no file or no
+      // line is left out here: the service refuses the whole request for it.
+      ranges: (r.callSites ?? [])
+        .filter((c) => typeof c?.file === "string" && c.file !== "" && Number.isInteger(c.startLine) && c.startLine > 0)
+        .slice(0, maxRanges)
+        .map((c) => ({ file: c.file, startLine: c.startLine, endLine: c.endLine ?? c.startLine, label: c.label ?? null })),
       changedInThisChange: r.changedInThisChange ?? null,
     };
-    // The service refuses a record with a line number and no file, so a half-filled range is dropped whole.
-    if (rec.file === null) { rec.startLine = null; rec.endLine = null; rec.ranges = []; }
+    // The service refuses a record with a line number and no file, so a half-filled OWN range is dropped whole. The
+    // call sites are not part of it: a record with no own range (the module's directory is unknown) keeps them, because
+    // the module call is then the only place a reader can still go.
+    if (rec.file === null) { rec.startLine = null; rec.endLine = null; }
     out.push(rec);
   }
   // Over the cap, the records that name a line come first: a record with only a failure code says less.
