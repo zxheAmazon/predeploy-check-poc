@@ -88,7 +88,10 @@ export function summarize(decision) {
     control: r.controlId ?? null,
     severity: r.severity ?? r.severityAfter ?? "-",
     resource: r.resource ?? "-",
-    detail: r.kind === "CONTROL_FAILED" ? String(r.detail ?? "") : "This change creates or raises an exposure on this resource.",
+    // An empty reason is filled, not shown empty: GitHub drops an annotation with no message, so the failure would
+    // vanish from the changed file, and an empty cell reads as if nothing were wrong.
+    detail: r.kind === "CONTROL_FAILED" ? (String(r.detail ?? "").trim() || `${r.controlId ?? "The control"} failed. The service gave no reason.`)
+      : "This change creates or raises an exposure on this resource.",
     help: help.get(`${r.controlId}|${r.resource}`) ?? null,
     location: r.location ?? null,
     changed: r.changedInThisChange ?? null,

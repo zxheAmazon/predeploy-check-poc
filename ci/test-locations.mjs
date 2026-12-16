@@ -21,10 +21,23 @@ test("a unified=0 diff becomes the changed line ranges, per file", () => {
   const d = ["diff --git a/infra/terraform/main.tf b/infra/terraform/main.tf",
     "--- a/infra/terraform/main.tf", "+++ b/infra/terraform/main.tf",
     "@@ -12,0 +13,4 @@", "+a", "+b", "+c", "+d",
-    "@@ -40,2 +44,0 @@", // a pure deletion adds no line, so it claims no range
-    "--- a/README.md", "+++ b/README.md", "@@ -1 +1 @@", "-x", "+y"].join("\n");
-  assert.deepEqual(parseChanged(d), { "infra/terraform/main.tf": [[13, 16]], "README.md": [[1, 1]] });
+    "@@ -40,2 +44,0 @@", // a pure deletion sits between new lines 44 and 45, so it claims both
+    "--- a/README.md", "+++ b/README.md", "@@ -1 +1 @@", "-x", "+y",
+    "--- a/top.yaml", "+++ b/top.yaml", "@@ -1,2 +0,0 @@", "-a", "-b"].join("\n"); // a deletion at the top claims line 1
+  assert.deepEqual(parseChanged(d), { "infra/terraform/main.tf": [[13, 16], [44, 45]], "README.md": [[1, 1]], "top.yaml": [[1, 1]] });
   assert.deepEqual(parseChanged(""), {});
+});
+
+test("a commit that only removes lines from a resource marks that resource changed", () => {
+  // The demo commit of deploy/platform/template.yaml: it removes the deletion protection of the load balancer
+  // (resource lines 32-45) and the tags of the asset model (lines 48-59), and replaces the port of the security group.
+  const d = ["--- a/t.yaml", "+++ b/t.yaml", "@@ -24,2 +24,2 @@", "-a", "-b", "+c", "+d",
+    "@@ -41,4 +40,0 @@", "-e", "-f", "-g", "-h", "@@ -64,3 +59,0 @@", "-i", "-j", "-k"].join("\n");
+  const changed = parseChanged(d)["t.yaml"];
+  const hit = (s, e) => changed.some(([a, b]) => a <= e && s <= b);
+  assert.ok(hit(16, 29), "the security group");
+  assert.ok(hit(32, 45), "the load balancer");
+  assert.ok(hit(48, 59), "the asset model");
 });
 
 test("a workflow run reads the pull request's own range; a machine reads the merge base", () => {

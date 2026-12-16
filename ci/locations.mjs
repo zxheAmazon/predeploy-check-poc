@@ -16,7 +16,14 @@ import { indexAssembly, inferRepoRoot } from "./forward/cdk.mjs";
 import { indexTemplate } from "./forward/cloudformation.mjs";
 import { markChanged, toCheckLocations } from "./forward/wire.mjs";
 
-/** `git diff --unified=0` output -> { file: [[start, end], ...] }. Only the lines the change ADDS or replaces. */
+/**
+ * `git diff --unified=0` output -> { file: [[start, end], ...] }, in the lines of the new file.
+ *
+ * A hunk that adds or replaces lines claims those lines. A pure deletion (`+N,0`) adds no line, but it is still a
+ * change: removing `deletion_protection.enabled` or a `Tags` block is how a resource starts to fail a control. Such a
+ * hunk sits between new lines N and N+1, so it claims both, and the resource on either side reads as changed. Claiming
+ * nothing would mark that resource "not changed here", which tells the reader the failure was already there.
+ */
 export function parseChanged(text) {
   const out = {};
   let file = null;
@@ -27,7 +34,7 @@ export function parseChanged(text) {
     if (m && file) {
       const start = Number(m[1]);
       const count = m[2] === undefined ? 1 : Number(m[2]);
-      if (count > 0) (out[file] ||= []).push([start, start + count - 1]);
+      (out[file] ||= []).push(count > 0 ? [start, start + count - 1] : [Math.max(start, 1), start + 1]);
     }
   }
   return out;

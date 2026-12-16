@@ -71,3 +71,13 @@ test("a decision with locations reaches both comments through summarize", () => 
   const old = summarize({ ...decision, reasons: [{ ...decision.reasons[0], location: undefined, changedInThisChange: undefined }] });
   assert.doesNotMatch(resultMarkdown(F, old, "deploy/storage"), /\| Code \|/);
 });
+
+test("a failed control with no reason still gets a message, so its annotation is not dropped", () => {
+  // IoTSiteWise.1 (no tags) comes back from the service with an empty reason. GitHub drops `::error ...::` with no
+  // message, so the asset model got no annotation on the changed file in pull request 24.
+  for (const detail of ["", "  ", undefined, null]) {
+    const s = summarize({ evaluatedAction: "DENY", decisionId: "x", reasons: [{ kind: "CONTROL_FAILED", controlId: "IoTSiteWise.1", severity: "LOW", resource: "PumpAssetModel", detail, location: AT }] });
+    assert.equal(s.problems[0].detail, "IoTSiteWise.1 failed. The service gave no reason.", String(detail));
+    assert.match(annotation("error", s.problems[0]), /::IoTSiteWise\.1 failed\. The service gave no reason\.$/);
+  }
+});
