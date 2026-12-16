@@ -15,7 +15,7 @@
 //                   reads the account's API URL from a parameter, and runs the check there. One comment, one row per
 //                   account. The workflow file holds no role ARN and no URL.
 import fs from "node:fs";
-import { check, summarize, resultMarkdown, marker, setOutput, signedCall } from "./lib.mjs";
+import { check, summarize, resultMarkdown, marker, setOutput, signedCall, annotation } from "./lib.mjs";
 import { FLAVORS, buildRequest, resolveTargetPath } from "./flavors.mjs";
 import { awsProviders } from "./tf-providers.mjs";
 import { targetsOf, runTargets, overallOf, targetsMarkdown } from "./targets.mjs";
@@ -63,7 +63,7 @@ function byTarget() {
   for (const r of run.rows) {
     if (r.status !== "CHECKED") { console.log(`::error title=Pre-deployment check could not run for account ${r.account}::${r.reason}`); continue; }
     const level = r.summary.blocked ? "error" : "warning";
-    for (const p of r.summary.problems) console.log(`::${level} title=${p.control ?? p.kind} on ${p.resource} (account ${r.account})::${p.detail}`);
+    for (const p of r.summary.problems) console.log(annotation(level, p, { account: r.account }));
   }
   for (const u of t.unassigned) console.log(`::error title=Pre-deployment check has no account for ${u.what}::${u.why}`);
   setOutput("verdict", o.verdict);
@@ -95,7 +95,7 @@ if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_S
 console.log(body);
 // Audit mode reports a denial as a warning, so a run that does not fail the job carries no error annotation.
 const level = summary.blocked ? "error" : "warning";
-for (const p of summary.problems) console.log(`::${level} title=${p.control ?? p.kind} on ${p.resource}::${p.detail}`);
+for (const p of summary.problems) console.log(annotation(level, p));
 setOutput("verdict", summary.blocked ? "BLOCKED" : "PASSED");
 setOutput("evaluated", summary.denied ? "DENY" : "ALLOW");
 process.exit(summary.blocked ? 1 : 0);

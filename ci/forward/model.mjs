@@ -1,4 +1,4 @@
-// VENDORED from the Amazon-internal package SecurityHubCodeToCloud, forward/src/model.mjs
+// VENDORED from the check service's source package, forward/src/model.mjs
 // Source commit: 9c0540e479e7191e7a82721d9ebf669da1d06fd0
 // Do not edit here. Change it there, run its tests, and copy the file again (ci/forward/README.md).
 // The forward index record: one row per (code range -> resource). The reverse tracers in remediate/

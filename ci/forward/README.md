@@ -1,6 +1,6 @@
 # ci/forward: the code index scanner (vendored)
 
-These files are a copy. They are maintained in the Amazon-internal package `SecurityHubCodeToCloud` under
+These files are a copy. They are maintained in the check service's source package under
 `forward/src/`, where they have their own tests and their own measurements. The header of each file names the source
 commit.
 
@@ -8,11 +8,11 @@ commit.
 there, and copy it again:
 
 ```bash
-W=/path/to/SecurityHubCodeToCloud
+W=/path/to/the-source-package
 SHA=$(git -C "$W" rev-parse HEAD)
 for f in model hcl terraform wire assembly frames cdk cloudformation; do
   {
-    echo "// VENDORED from the Amazon-internal package SecurityHubCodeToCloud, forward/src/$f.mjs"
+    echo "// VENDORED from the check service's source package, forward/src/$f.mjs"
     echo "// Source commit: $SHA"
     echo "// Do not edit here. Change it there, run its tests, and copy the file again (ci/forward/README.md)."
     cat "$W/forward/src/$f.mjs"

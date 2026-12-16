@@ -90,6 +90,8 @@ export function summarize(decision) {
     resource: r.resource ?? "-",
     detail: r.kind === "CONTROL_FAILED" ? String(r.detail ?? "") : "This change creates or raises an exposure on this resource.",
     help: help.get(`${r.controlId}|${r.resource}`) ?? null,
+    location: r.location ?? null,
+    changed: r.changedInThisChange ?? null,
   }));
   // `denied` is what the controls say (evaluatedAction). `blocked` is what is enforced, so it decides pass or fail of
   // the job. In audit mode the service denies and still allows, so a denied change passes and `audit` is true. A
@@ -102,6 +104,57 @@ export function summarize(decision) {
 
 /** One table cell: a pipe is escaped and line breaks become spaces, so a value cannot break the table. */
 export const cell = (s) => String(s).replace(/\|/g, "\\|").replace(/\s+/g, " ").trim();
+
+// ---- where the code is ----
+// A location comes back from the check service, which got it from this job's own records. It is still printed as data:
+// a path is shown only when it is a plain relative path, and every value that goes into a workflow command is escaped.
+const SAFE_PATH = /^[\w.\-/@+~ ]{1,400}$/;
+const lineOk = (n) => Number.isInteger(n) && n > 0 && n < 10_000_000;
+
+/** The usable location of a problem: { file, startLine, endLine }, or null when there is none or it is not a plain path. */
+export function placeOf(p) {
+  const l = p?.location;
+  if (!l || typeof l.file !== "string" || !SAFE_PATH.test(l.file) || l.file.startsWith("/") || l.file.split("/").includes("..")) return null;
+  if (!lineOk(l.startLine)) return null;
+  return { file: l.file, startLine: l.startLine, endLine: lineOk(l.endLine) && l.endLine >= l.startLine ? l.endLine : l.startLine };
+}
+
+/**
+ * The "Code" cell of the problem table: the file and the lines, as a link to the pull request's own commit when this
+ * job runs on github.com for a known repository and commit. "-" when the problem has no usable location.
+ */
+export function codeCell(p, env = process.env) {
+  const at = placeOf(p);
+  if (!at) return "-";
+  const span = at.endLine > at.startLine ? `${at.startLine}-${at.endLine}` : `${at.startLine}`;
+  const text = `\`${at.file}:${span}\``;
+  const repo = String(env.GITHUB_REPOSITORY ?? "");
+  const commit = String(env.CHECK_COMMIT ?? env.CHECK_HEAD ?? "");
+  const note = p.changed === true ? " (changed here)" : "";
+  if (env.GITHUB_SERVER_URL !== "https://github.com" || !/^[\w.-]+\/[\w.-]+$/.test(repo) || !/^[0-9a-f]{40}$/.test(commit)) return text + note;
+  const anchor = at.endLine > at.startLine ? `#L${at.startLine}-L${at.endLine}` : `#L${at.startLine}`;
+  return `[${text}](https://github.com/${repo}/blob/${commit}/${at.file.split("/").map(encodeURIComponent).join("/")}${anchor})${note}`;
+}
+
+// Workflow command escaping, as the GitHub Actions toolkit does it: a value must not end the command or start another.
+const escapeData = (s) => String(s ?? "").replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+const escapeProperty = (s) => escapeData(s).replace(/:/g, "%3A").replace(/,/g, "%2C");
+
+/** One annotation line. With a usable location it is attached to the file and the lines, so it shows on the changed file. */
+export function annotation(level, p, { account = null } = {}) {
+  const at = placeOf(p);
+  const title = `${p.control ?? p.kind} on ${p.resource}${account ? ` (account ${account})` : ""}`;
+  const props = [...(at ? [`file=${escapeProperty(at.file)}`, `line=${at.startLine}`, `endLine=${at.endLine}`] : []), `title=${escapeProperty(title)}`];
+  return `::${level === "error" ? "error" : "warning"} ${props.join(",")}::${escapeData(p.detail)}`;
+}
+
+/** The problem table of a comment. The Code column appears only when a problem has a usable location. */
+export function problemTable(problems, env = process.env) {
+  const withCode = problems.some((p) => placeOf(p));
+  const lines = [`| Control | Severity | Resource |${withCode ? " Code |" : ""} Why it failed | How to fix |`, `|---|---|---|${withCode ? "---|" : ""}---|---|`];
+  for (const p of problems) lines.push(`| ${cell(p.control ?? p.kind)} | ${cell(p.severity)} | \`${cell(p.resource)}\` |${withCode ? ` ${codeCell(p, env)} |` : ""} ${cell(p.detail)} | ${p.help ? `[Guidance](${p.help})` : "-"} |`);
+  return lines;
+}
 
 /** The hidden first line that identifies this flavor's comment, so a later run updates it in place. */
 export const marker = (flavor) => `<!-- predeploy-check:${flavor} -->`;
@@ -120,8 +173,7 @@ export function resultMarkdown(F, s, target = F.defaultPath) {
   const lines = [marker(F.key), `### Pre-deployment security check (${F.name}) — ${headline}`, "",
     checkedLine(target, s.controlSet), ""];
   if (s.blocked || s.audit) {
-    lines.push("| Control | Severity | Resource | Why it failed | How to fix |", "|---|---|---|---|---|");
-    for (const p of s.problems) lines.push(`| ${cell(p.control ?? p.kind)} | ${cell(p.severity)} | \`${cell(p.resource)}\` | ${cell(p.detail)} | ${p.help ? `[Guidance](${p.help})` : "-"} |`);
+    lines.push(...problemTable(s.problems));
     lines.push("", s.audit
       ? "This check runs in audit mode, so it does not fail the job. In enforce mode this change **would be blocked**, and this pull request could not merge until the check passed. Nothing was deployed."
       : "Nothing was deployed. This pull request cannot merge until the check passes.");

@@ -1,4 +1,4 @@
-// VENDORED from the Amazon-internal package SecurityHubCodeToCloud, forward/src/wire.mjs
+// VENDORED from the check service's source package, forward/src/wire.mjs
 // Source commit: 9c0540e479e7191e7a82721d9ebf669da1d06fd0
 // Do not edit here. Change it there, run its tests, and copy the file again (ci/forward/README.md).
 // Forward index records -> the `locations` field of a check request.

@@ -10,7 +10,7 @@
 //   targetsMarkdown  the comment for the pull request, or the text for a terminal
 //
 // Rule for every function here: a resource that was not checked is reported as not checked. It never counts as passed.
-import { check, summarize, marker, cell } from "./lib.mjs";
+import { check, summarize, marker, cell, problemTable } from "./lib.mjs";
 import { providerAccounts } from "./tf-providers.mjs";
 
 const ACCOUNT = /^\d{12}$/;
@@ -123,8 +123,7 @@ export function targetsMarkdown(F, { rows, unassigned = [], unassignedResources 
   if (unassignedResources) lines.push(`| (no account) | ⚠ Not checked: ${unassignedResources.count} ${unassignedResources.count === 1 ? "resource has" : "resources have"} a provider with no account (${cell(unassignedResources.addresses.map((a) => `\`${a}\``).join(", "))}) | - | - |${local ? " - |" : ""}`);
   lines.push("");
   for (const r of rows.filter((x) => x.status === "CHECKED" && x.summary.denied)) {
-    lines.push(`**Account ${r.account}**`, "", "| Control | Severity | Resource | Why it failed | How to fix |", "|---|---|---|---|---|");
-    for (const p of r.summary.problems) lines.push(`| ${cell(p.control ?? p.kind)} | ${cell(p.severity)} | \`${cell(p.resource)}\` | ${cell(p.detail)} | ${p.help ? `[Guidance](${p.help})` : "-"} |`);
+    lines.push(`**Account ${r.account}**`, "", ...problemTable(r.summary.problems));
     lines.push("");
   }
   if (local) {
