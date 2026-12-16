@@ -41,7 +41,8 @@ const notChecked = (reason) => {
 // By target: one check per account the change deploys to.
 function byTarget() {
   const target = resolveTargetPath(key, process.env.CHECK_PATH);
-  const { body } = buildRequest(key);
+  const { body, locationNote } = buildRequest(key);
+  console.log(`Code locations: ${locationNote}`);
   const region = process.env.CHECK_REGION || "us-east-1";
   const roleName = process.env.CHECK_ROLE_NAME;
   const token = process.env.CHECK_OIDC_TOKEN;
@@ -79,7 +80,9 @@ let target;
 let decision;
 try {
   target = resolveTargetPath(key, process.env.CHECK_PATH);
-  decision = check(buildRequest(key).body);
+  const request = buildRequest(key);
+  console.log(`Code locations: ${request.locationNote}`);
+  decision = check(request.body);
 } catch (e) {
   notChecked(e.message);
 }

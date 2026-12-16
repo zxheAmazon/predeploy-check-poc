@@ -55,6 +55,12 @@ inputs:
     description: "The region the request to the check service is signed for."
     required: false
     default: us-east-1
+  locations:
+    description: >-
+      on (the default) sends where each resource is in this repository's code, so the result names a file and a line.
+      off sends none, and the result names only the resource. Only the records travel; no file text does.
+    required: false
+    default: "on"
   fix-app-id:
     description: >-
       The GitHub App that opens the fix pull request. Leave empty to open no fix pull request; the result comment on
@@ -113,6 +119,12 @@ runs:
       if: ${{ inputs.flavor == 'cdk' }}
       shell: bash
       working-directory: ${{ steps.target.outputs.path }}
+      # CDK_DEBUG=true makes the CDK CLI write aws:cdk:creationStack into <Stack>.metadata.json: the file and the line
+      # of the `new` call that made each resource, recorded by the tool itself. Without it the cloud assembly holds no
+      # position at all and the check can only name the resource. Measured cost on this repository's app: see
+      # ci/forward/README.md.
+      env:
+        CDK_DEBUG: "true"
       run: |
         npm ci --ignore-scripts --no-audit --no-fund
         npx cdk synth --quiet
@@ -169,6 +181,12 @@ runs:
         CHECK_REF: ${{ github.head_ref }}
         CHECK_PR: ${{ github.event.pull_request.number }}
         CHECK_JOB: predeploy-check (${{ inputs.flavor }})
+        # The pull request's base and head, so the check can say which problems THIS pull request introduced and which
+        # were already in the code. The caller's checkout must have both commits (fetch-depth: 0); with a shallow
+        # checkout the range cannot be read and every result is reported as undecided, never as unchanged.
+        CHECK_BASE: ${{ github.event.pull_request.base.sha }}
+        CHECK_HEAD: ${{ github.event.pull_request.head.sha }}
+        CHECK_LOCATIONS: ${{ inputs.locations }}
       run: node "${{ steps.target.outputs.scripts }}/predeploy-check.mjs" "${{ inputs.flavor }}"
 
     - name: Post the result on the pull request

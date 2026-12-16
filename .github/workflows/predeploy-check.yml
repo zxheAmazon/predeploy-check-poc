@@ -36,6 +36,10 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
+          # Both the base and the head commit, so the check can say which problems this pull request introduced and
+          # which were already in the code. With the default shallow checkout that range cannot be read, and every
+          # result is then reported as undecided rather than as unchanged.
+          fetch-depth: 0
 
       - uses: ./.github/actions/predeploy-check
         with:

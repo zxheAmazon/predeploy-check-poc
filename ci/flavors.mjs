@@ -7,8 +7,12 @@
 // is what it reads when the caller names no path: the template file for CloudFormation, the directory for CDK and
 // Terraform. `autoFix` says whether the service can propose a fix for the flavor today. A fix is kept only when the
 // patched change passes the check again.
+// Every request also carries `locations`: where each resource is in this repository's code, so the pull request comment
+// can say "deploy/storage/main.tf line 12" instead of only naming the resource (ci/locations.mjs). Only the records
+// travel; no file text does.
 import fs from "node:fs";
 import path from "node:path";
+import { buildLocations } from "./locations.mjs";
 
 export const FLAVORS = {
   cloudformation: { key: "cloudformation", name: "CloudFormation", defaultPath: "infra/cloudformation/bucket.json", autoFix: true },
@@ -111,15 +115,26 @@ export function buildRequest(flavor, root = ".", env = process.env) {
   const target = resolveTargetPath(flavor, env.CHECK_PATH);
   const github = githubContext(env);
   const common = { ...requestOptions(env), ...(github ? { github } : {}) };
+  // CHECK_LOCATIONS=off sends no code locations. The check then runs as it did before the index existed: the answer
+  // names the resource and no file. Anything else builds the index.
+  const index = (args) => (String(env.CHECK_LOCATIONS ?? "on").trim().toLowerCase() === "off"
+    ? { locations: [], note: "code locations are off (CHECK_LOCATIONS=off)" }
+    : buildLocations(flavor, { root, target, env, ...args }));
+  // An empty index is left out of the body, so a flavor that produced none sends the request it sent before. The note
+  // travels beside the body and never inside it: the gates of the check routes refuse a field they do not know, and
+  // `locationNote` is not one of them.
+  const withIndex = (body, args) => { const i = index(args); return { file: target, locationNote: i.note, body: i.locations.length ? { ...body, locations: i.locations } : body }; };
+
   if (flavor === "cloudformation") {
-    return { file: target, body: { template: fs.readFileSync(path.join(root, target), "utf8"), ...common } };
+    return withIndex({ template: fs.readFileSync(path.join(root, target), "utf8"), ...common }, { templateFile: target });
   }
   if (flavor === "cdk") {
     const t = readCdkTemplate(root, target);
-    return { file: target, body: { template: t.text, source: readCdkSource(root, target), ...common } };
+    return withIndex({ template: t.text, source: readCdkSource(root, target), ...common }, {});
   }
   if (flavor === "terraform") {
-    return { file: target, body: { plan: JSON.parse(fs.readFileSync(path.join(root, tfPlan(target)), "utf8")), source: readTfSource(root, target), ...common } };
+    const plan = JSON.parse(fs.readFileSync(path.join(root, tfPlan(target)), "utf8"));
+    return withIndex({ plan, source: readTfSource(root, target), ...common }, { plan });
   }
   throw new Error(`unknown flavor ${String(flavor)}`);
 }

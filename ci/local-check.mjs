@@ -69,10 +69,13 @@ export function localCheck(args, deps, root = ".") {
   const lockFile = path.join(root, target, ".terraform.lock.hcl");
   const hadLock = fs.existsSync(lockFile);
   let request;
+  let locationNote = null;
   try {
     if (args.flavor === "terraform") deps.plan(target);
     // No workflow run exists, and the service sets the controls and the mode of a local check itself.
-    request = buildRequest(args.flavor, root, { CHECK_PATH: target }).body;
+    const built = buildRequest(args.flavor, root, { CHECK_PATH: target });
+    locationNote = built.locationNote;
+    request = built.body;
   } finally {
     // The plan can hold values of the configuration. It is not left in the working tree. Nor is a lock file that
     // `terraform init` made for this check: a lock file that was there before stays as it was.
@@ -81,7 +84,7 @@ export function localCheck(args, deps, root = ".") {
       if (!hadLock) fs.rmSync(lockFile, { force: true });
     }
   }
-  const body = Object.fromEntries(["template", "plan", "source"].filter((k) => request[k] !== undefined).map((k) => [k, request[k]]));
+  const body = Object.fromEntries(["template", "plan", "source", "locations"].filter((k) => request[k] !== undefined).map((k) => [k, request[k]]));
 
   // One account per credential set. Two profiles of one account are one target: the first one is used.
   const byAccount = new Map();
@@ -99,7 +102,7 @@ export function localCheck(args, deps, root = ".") {
   };
   const run = runTargets({ accounts: t.accounts, body: t.providerAccounts ? { ...body, providerAccounts: t.providerAccounts } : body, signIn, call: deps.call, route: "/v1/local-checks" });
   const result = { rows: run.rows, unassigned: t.unassigned, unassignedResources: run.unassignedResources };
-  return { text: targetsMarkdown(F, result, target, { local: true }), result, overall: overallOf(result), target };
+  return { text: targetsMarkdown(F, result, target, { local: true }), result, overall: overallOf(result), target, locationNote };
 }
 
 const realDeps = (scripts) => ({
@@ -133,9 +136,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     if (args.json) {
       console.log(JSON.stringify({ verdict: r.overall.verdict, denied: r.overall.denied, target: r.target,
         targets: r.result.rows.map((x) => ({ account: x.account, status: x.status, reason: x.reason ?? null, ms: x.ms ?? null, evaluatedAction: x.decision?.evaluatedAction ?? null, checkId: x.decision?.decisionId ?? null, problems: x.summary?.problems ?? [] })),
-        unassigned: r.result.unassigned, unassignedResources: r.result.unassignedResources, text: r.text }));
+        unassigned: r.result.unassigned, unassignedResources: r.result.unassignedResources, locationNote: r.locationNote, text: r.text }));
     } else {
       console.log(r.text);
+      if (r.locationNote) console.log(`\nCode locations: ${r.locationNote}`);
     }
     process.exit(!args.failOnDeny ? 0 : r.overall.verdict === "NOT_CHECKED" ? 2 : r.overall.denied ? 1 : 0);
   } catch (e) {
